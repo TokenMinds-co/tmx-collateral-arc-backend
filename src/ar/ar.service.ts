@@ -1,0 +1,738 @@
+import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { PrismaService } from '../prisma.service';
+import { ArStage, Prisma } from '@prisma/client';
+import {
+  CreateARDto,
+  ApproveAndCreateRouteDto,
+  RecordBuyerConfirmationDto,
+  RecordAssignmentDto,
+  SendFinancingDto,
+  RecordRepaymentDto,
+  ReleaseEscrowDto,
+  DistributeSettlementDto,
+  SetupPaymentRoutingDto,
+  SetupEscrowSettlementDto,
+} from './dto/ar.dto';
+
+const HEX = '0123456789abcdef';
+function fakeWalletAddress() {
+  return (
+    '0x' +
+    Array.from({ length: 40 }, () => HEX[Math.floor(Math.random() * 16)]).join(
+      '',
+    )
+  );
+}
+function fakeTxHash() {
+  return (
+    '0x' +
+    Array.from({ length: 64 }, () => HEX[Math.floor(Math.random() * 16)]).join(
+      '',
+    )
+  );
+}
+function fakeBlockNumber() {
+  return String(52_000_000 + Math.floor(Math.random() * 1_000_000));
+}
+function nextNumber(prefix: string) {
+  return `${prefix}-${Math.floor(1000 + Math.random() * 9000)}`;
+}
+
+const DEMO_FINANCIER_ID = '11111111-1111-1111-1111-111111111111';
+
+@Injectable()
+export class ARService {
+  private readonly logger = new Logger(ARService.name);
+
+  constructor(private readonly prisma: PrismaService) {}
+
+  // ─── Private helpers ───────────────────────────────────────────────────────
+
+  private toStageEnum(raw: string): ArStage {
+    const map: Record<string, ArStage> = {
+      Submitted: ArStage.Submitted,
+      'Buyer Not Verified': ArStage.Buyer_Not_Verified,
+      'Review Pending': ArStage.Review_Pending,
+      'Under Review': ArStage.Under_Review,
+      'Details Requested': ArStage.Details_Requested,
+      Rejected: ArStage.Rejected,
+      Verified: ArStage.Verified,
+      'Buyer Confirmed': ArStage.Buyer_Confirmed,
+      'Receivable Assigned': ArStage.Receivable_Assigned,
+      Approved: ArStage.Approved,
+      'Payment Route Ready': ArStage.Payment_Route_Ready,
+      'Notice Sent': ArStage.Notice_Sent,
+      'Buyer Acknowledged': ArStage.Buyer_Acknowledged,
+      'Buyer Dispute': ArStage.Buyer_Dispute,
+      'Settlement Setup': ArStage.Settlement_Setup,
+      'Financing Sent': ArStage.Financing_Sent,
+      'Awaiting Repayment': ArStage.Awaiting_Repayment,
+      'Payment Overdue': ArStage.Payment_Overdue,
+      'Settlement Completed': ArStage.Settlement_Completed,
+      'Settlement Failed': ArStage.Settlement_Failed,
+      Closed: ArStage.Closed,
+      'Escrow Created': ArStage.Escrow_Created,
+      'Escrow Shared With Buyer': ArStage.Escrow_Shared_With_Buyer,
+      'Buyer Funded Escrow': ArStage.Buyer_Funded_Escrow,
+      'Financing Sent To Merchant': ArStage.Financing_Sent_To_Merchant,
+      'Awaiting Shipment Completion': ArStage.Awaiting_Shipment_Completion,
+      'Escrow Released': ArStage.Escrow_Released,
+    };
+    return map[raw] ?? ArStage.Submitted;
+  }
+
+  private async advanceStage(
+    arId: string,
+    fromStage: string,
+    toStage: string,
+    note?: string,
+    actorRole = 'financier',
+  ) {
+    const to = this.toStageEnum(toStage);
+    const from = this.toStageEnum(fromStage);
+    await this.prisma.$transaction([
+      this.prisma.accountsReceivable.update({
+        where: { id: arId },
+        data: { currentStage: to },
+      }),
+      this.prisma.stageEvent.create({
+        data: {
+          arId,
+          fromStage: from,
+          toStage: to,
+          actorRole,
+          note: note ?? null,
+        },
+      }),
+    ]);
+  }
+
+  private async getARById(id: string) {
+    const ar = await this.prisma.accountsReceivable.findFirst({
+      where: { id },
+    });
+    if (!ar) throw new NotFoundException(`AR with id "${id}" not found`);
+    return ar;
+  }
+
+  // ─── Queries ──────────────────────────────────────────────────────────────
+
+  async listARs(merchantId?: string) {
+    return this.prisma.accountsReceivable.findMany({
+      where: merchantId ? { merchantId } : undefined,
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  async getARDetail(arNumber: string) {
+    const ar = await this.prisma.accountsReceivable.findUnique({
+      where: { arNumber },
+    });
+    if (!ar) throw new NotFoundException(`AR ${arNumber} not found`);
+
+    const [
+      escrow,
+      transactions,
+      merchant,
+      positions,
+      events,
+      settlementConfigs,
+      buyerConfirmations,
+      receivableAssignments,
+    ] = await Promise.all([
+      this.prisma.escrow.findFirst({
+        where: { arId: ar.id },
+        orderBy: { createdAt: 'desc' },
+      }),
+      this.prisma.transaction.findMany({
+        where: { arId: ar.id },
+        orderBy: { createdAt: 'desc' },
+      }),
+      this.prisma.appUser.findUnique({ where: { id: ar.merchantId } }),
+      this.prisma.financingPosition.findMany({ where: { arId: ar.id } }),
+      this.prisma.stageEvent.findMany({
+        where: { arId: ar.id },
+        orderBy: { createdAt: 'asc' },
+      }),
+      this.prisma.settlementConfig.findMany({
+        where: { arId: ar.id },
+        orderBy: { createdAt: 'desc' },
+      }),
+      this.prisma.buyerConfirmation.findMany({
+        where: { arId: ar.id },
+        orderBy: { createdAt: 'desc' },
+      }),
+      this.prisma.receivableAssignment.findMany({
+        where: { arId: ar.id },
+        orderBy: { createdAt: 'desc' },
+      }),
+    ]);
+
+    return {
+      ar,
+      escrow: escrow ?? null,
+      transactions,
+      merchant: merchant ?? null,
+      positions,
+      events,
+      settlement: settlementConfigs[0] ?? null,
+      confirmation: buyerConfirmations[0] ?? null,
+      assignment: receivableAssignments[0] ?? null,
+    };
+  }
+
+  // ─── Create AR ────────────────────────────────────────────────────────────
+
+  async createAR(dto: CreateARDto) {
+    const arNumber = nextNumber('AR');
+    const ar = await this.prisma.accountsReceivable.create({
+      data: {
+        arNumber,
+        merchantId: dto.merchantId,
+        buyerName: dto.buyerName,
+        buyerWallet: dto.buyerWallet ?? null,
+        invoiceAmount: dto.invoiceAmount,
+        financingAmount: dto.financingAmount,
+        apr: dto.apr ?? 9.5,
+        dueDate: new Date(dto.dueDate),
+        riskScore: dto.riskScore ?? 72,
+        currentStage: ArStage.Submitted,
+      },
+    });
+    await this.prisma.stageEvent.create({
+      data: {
+        arId: ar.id,
+        fromStage: null,
+        toStage: ArStage.Submitted,
+        actorRole: 'merchant',
+        note: 'Receivable submitted by merchant',
+      },
+    });
+    return ar;
+  }
+
+  // ─── Stage transitions ────────────────────────────────────────────────────
+
+  async startReview(arId: string) {
+    await this.advanceStage(
+      arId,
+      'Submitted',
+      'Review Pending',
+      'Review opened',
+    );
+  }
+
+  async runBuyerVerification(
+    arId: string,
+    currentStage: string,
+    passed: boolean,
+  ) {
+    const target = passed ? 'Review Pending' : 'Buyer Not Verified';
+    const note = passed
+      ? 'Buyer, invoice, shipment, documents verified via external sources.'
+      : 'External verification incomplete — missing or failed checks.';
+    await this.advanceStage(arId, currentStage, target, note);
+  }
+
+  async simulateBuyerVerified(arId: string) {
+    await this.advanceStage(
+      arId,
+      'Buyer Not Verified',
+      'Review Pending',
+      'Buyer verification completed (simulated)',
+    );
+  }
+
+  async runVerification(arId: string) {
+    await this.advanceStage(
+      arId,
+      'Under Review',
+      'Verified',
+      'Trade data, invoice, shipment and buyer cross-checked',
+    );
+  }
+
+  async recordBuyerConfirmation(arId: string, dto: RecordBuyerConfirmationDto) {
+    await this.prisma.buyerConfirmation.create({
+      data: {
+        arId,
+        buyerName: dto.buyerName,
+        confirmationStatus: dto.dispute ? 'Disputed' : 'Confirmed',
+        confirmedAmount: dto.confirmedAmount,
+        confirmedDueDate: new Date(dto.confirmedDueDate),
+        disputeStatus: dto.dispute ? 'Open' : 'None',
+        repaymentAcknowledged: dto.acknowledged,
+        confirmedAt: new Date(),
+      },
+    });
+    if (!dto.dispute) {
+      await this.advanceStage(
+        arId,
+        'Verified',
+        'Buyer Confirmed',
+        'Buyer confirmed invoice and repayment instruction',
+      );
+    }
+  }
+
+  async recordAssignment(arId: string, dto: RecordAssignmentDto) {
+    await this.prisma.receivableAssignment.create({
+      data: {
+        arId,
+        assignmentType: dto.assignmentType,
+        assignmentStatus: 'Active',
+        noticeSent: dto.noticeSent,
+        buyerAcknowledged: dto.buyerAcknowledged,
+        repaymentRightsStatus: dto.buyerAcknowledged
+          ? 'Acknowledged'
+          : 'Pending',
+        assignedAt: new Date(),
+      },
+    });
+    await this.advanceStage(
+      arId,
+      'Buyer Confirmed',
+      'Receivable Assigned',
+      `${dto.assignmentType} recorded`,
+    );
+  }
+
+  async approveAR(arId: string, fromStage?: string) {
+    await this.advanceStage(
+      arId,
+      fromStage ?? 'Under Review',
+      'Approved',
+      'Financing approved',
+    );
+  }
+
+  async rejectAR(arId: string, currentStage: string, reason?: string) {
+    await this.advanceStage(
+      arId,
+      currentStage,
+      'Rejected',
+      reason ? `Rejected: ${reason}` : 'Rejected by financier',
+    );
+  }
+
+  async requestDetails(arId: string, currentStage: string, note?: string) {
+    await this.advanceStage(
+      arId,
+      currentStage,
+      'Details Requested',
+      note
+        ? `Details requested: ${note}`
+        : 'Additional details requested from merchant',
+    );
+  }
+
+  // ─── Approve + create route ────────────────────────────────────────────────
+
+  async approveAndCreateRoute(arId: string, dto: ApproveAndCreateRouteDto) {
+    await this.advanceStage(
+      arId,
+      dto.fromStage,
+      'Approved',
+      'Financing approved',
+    );
+
+    const settlementWallet = fakeWalletAddress();
+    const buyerWallet = fakeWalletAddress();
+    const instruction = `Send ${dto.financingAmount} USDC to ${settlementWallet} on or before ${dto.dueDate}. Reference: ${dto.arNumber}.`;
+    const noa = `NOTICE OF ASSIGNMENT — Receivable ${dto.arNumber}. The merchant has assigned all rights to payment under this receivable to TMX Capital. All payments must be remitted to the address above on or before ${dto.dueDate}.`;
+
+    let escrowId: string | null = null;
+    if (dto.settlementMethod === 'escrow') {
+      const esc = await this.prisma.escrow.create({
+        data: {
+          escrowNumber: nextNumber('ESC'),
+          arId,
+          walletAddress: settlementWallet,
+          stablecoin: 'USDC',
+          network: 'Polygon',
+          escrowStatus: 'Created',
+          buyerFundedAmount: 0,
+          financedAmount: 0,
+          maturityDate: new Date(dto.dueDate),
+        },
+      });
+      escrowId = esc.id;
+    }
+
+    await this.prisma.settlementConfig.create({
+      data: {
+        arId,
+        settlementMethod:
+          dto.settlementMethod === 'escrow' ? 'escrow' : 'payment_routing',
+        settlementWallet,
+        repaymentAccount: buyerWallet,
+        buyerPaymentInstruction: instruction,
+        noticeOfAssignment: noa,
+        buyerEmail: dto.buyerEmail,
+        assignmentStatus: 'Linked',
+        repaymentStatus: 'Pending',
+        settlementStatus:
+          dto.settlementMethod === 'escrow'
+            ? 'Escrow Created'
+            : 'Routing Active',
+        dueDate: new Date(dto.dueDate),
+        routingRules: 'Sweep to financier on receipt; residual to merchant.',
+      },
+    });
+
+    await this.prisma.accountsReceivable.update({
+      where: { id: arId },
+      data: {
+        financingAmount: dto.financingAmount,
+        apr: dto.apr,
+        dueDate: new Date(dto.dueDate),
+      },
+    });
+
+    await this.advanceStage(
+      arId,
+      'Approved',
+      'Payment Route Ready',
+      'Payment route created automatically',
+    );
+    return { settlementWallet, escrowId };
+  }
+
+  // ─── Buyer notice & acknowledgement ──────────────────────────────────────
+
+  async sendBuyerNotice(arId: string) {
+    await this.prisma.settlementConfig.updateMany({
+      where: { arId },
+      data: { noticeSentAt: new Date() },
+    });
+    await this.advanceStage(
+      arId,
+      'Payment Route Ready',
+      'Notice Sent',
+      'Buyer notice and payment instructions sent',
+    );
+  }
+
+  async buyerAcknowledge(arId: string) {
+    await this.prisma.settlementConfig.updateMany({
+      where: { arId },
+      data: {
+        buyerAcknowledgedAt: new Date(),
+        assignmentStatus: 'Acknowledged',
+      },
+    });
+    await this.advanceStage(
+      arId,
+      'Notice Sent',
+      'Buyer Acknowledged',
+      'Buyer acknowledged receivable and repayment destination',
+    );
+  }
+
+  async buyerDispute(arId: string, reason?: string, fromStage?: string) {
+    await this.prisma.settlementConfig.updateMany({
+      where: { arId },
+      data: { buyerDisputeReason: reason ?? 'Buyer disputed' },
+    });
+    await this.advanceStage(
+      arId,
+      fromStage ?? 'Payment Route Ready',
+      'Buyer Dispute',
+      reason ? `Buyer dispute: ${reason}` : 'Buyer raised a dispute',
+    );
+  }
+
+  // ─── Legacy settlement setup ──────────────────────────────────────────────
+
+  async setupPaymentRouting(arId: string, dto: SetupPaymentRoutingDto) {
+    await this.prisma.settlementConfig.create({
+      data: {
+        arId,
+        settlementMethod: 'payment_routing',
+        settlementWallet: dto.settlementWallet,
+        repaymentAccount: dto.repaymentAccount,
+        buyerPaymentInstruction: dto.buyerPaymentInstruction,
+        assignmentStatus: 'Linked',
+        repaymentStatus: 'Pending',
+        settlementStatus: 'Routing Active',
+        dueDate: new Date(dto.dueDate),
+        routingRules: dto.routingRules,
+      },
+    });
+    await this.advanceStage(
+      arId,
+      'Approved',
+      'Settlement Setup',
+      'Payment routing instruction created',
+    );
+  }
+
+  async setupEscrowSettlement(arId: string, dto: SetupEscrowSettlementDto) {
+    const escrowNumber = nextNumber('ESC');
+    const wallet = fakeWalletAddress();
+    const esc = await this.prisma.escrow.create({
+      data: {
+        escrowNumber,
+        arId,
+        walletAddress: wallet,
+        stablecoin: dto.stablecoin,
+        network: dto.network,
+        escrowStatus: 'Created',
+        buyerFundedAmount: 0,
+        financedAmount: 0,
+        maturityDate: new Date(dto.maturityDate),
+      },
+    });
+    await this.prisma.settlementConfig.create({
+      data: {
+        arId,
+        settlementMethod: 'escrow',
+        settlementWallet: wallet,
+        assignmentStatus: 'Linked',
+        repaymentStatus: 'Pending',
+        settlementStatus: 'Escrow Created',
+        dueDate: new Date(dto.maturityDate),
+      },
+    });
+    await this.prisma.accountsReceivable.update({
+      where: { id: arId },
+      data: { apr: dto.apr },
+    });
+    await this.advanceStage(
+      arId,
+      'Approved',
+      'Settlement Setup',
+      `Escrow ${escrowNumber} deployed at ${wallet}`,
+    );
+    return esc;
+  }
+
+  // ─── Send financing ────────────────────────────────────────────────────────
+
+  async sendFinancing(arId: string, dto: SendFinancingDto) {
+    const [financierWallet, merchantWallet] = await Promise.all([
+      this.prisma.wallet.findFirst({ where: { userId: DEMO_FINANCIER_ID } }),
+      this.prisma.wallet.findFirst({ where: { userId: dto.merchantId } }),
+    ]);
+
+    if (financierWallet) {
+      await this.prisma.wallet.update({
+        where: { id: financierWallet.id },
+        data: { balance: { decrement: dto.amount } },
+      });
+    }
+    if (merchantWallet) {
+      await this.prisma.wallet.update({
+        where: { id: merchantWallet.id },
+        data: { balance: { increment: dto.amount } },
+      });
+    }
+
+    await this.prisma.financingPosition.create({
+      data: {
+        positionNumber: nextNumber('POS'),
+        arId,
+        financierId: DEMO_FINANCIER_ID,
+        principalAmount: dto.amount,
+        apr: dto.apr,
+        financingStatus: 'Active',
+      },
+    });
+
+    if (dto.escrowId) {
+      await this.prisma.escrow.update({
+        where: { id: dto.escrowId },
+        data: { escrowStatus: 'Financed', financedAmount: dto.amount },
+      });
+    }
+
+    await this.prisma.transaction.create({
+      data: {
+        txNumber: nextNumber('TX'),
+        txHash: fakeTxHash(),
+        arId,
+        escrowId: dto.escrowId ?? null,
+        txType: 'Financing Sent to Merchant',
+        amount: dto.amount,
+        status: 'Confirmed',
+        blockNumber: fakeBlockNumber(),
+        network: 'Polygon',
+        fromAddress: financierWallet?.walletAddress ?? '0xFinancier',
+        toAddress: merchantWallet?.walletAddress ?? '0xMerchant',
+      },
+    });
+
+    await this.prisma.settlementConfig.updateMany({
+      where: { arId },
+      data: { repaymentStatus: 'Awaiting Repayment' },
+    });
+
+    await this.advanceStage(
+      arId,
+      dto.fromStage ?? 'Buyer Acknowledged',
+      'Financing Sent',
+      'Capital transferred to merchant · awaiting buyer repayment',
+    );
+  }
+
+  // ─── Repayment + release ──────────────────────────────────────────────────
+
+  async recordRepayment(arId: string, dto: RecordRepaymentDto) {
+    await this.prisma.transaction.create({
+      data: {
+        txNumber: nextNumber('TX'),
+        txHash: fakeTxHash(),
+        arId,
+        txType: 'Buyer Repayment Received',
+        amount: dto.amount,
+        status: 'Confirmed',
+        blockNumber: fakeBlockNumber(),
+        network: 'Polygon',
+        fromAddress: '0xBuyer',
+        toAddress: dto.settlementWallet,
+      },
+    });
+    await this.prisma.settlementConfig.updateMany({
+      where: { arId },
+      data: {
+        repaymentStatus: 'Received',
+        settlementStatus: 'Awaiting Distribution',
+      },
+    });
+    await this.advanceStage(
+      arId,
+      'Financing Sent',
+      'Settlement Completed',
+      'Buyer repayment received',
+    );
+  }
+
+  async releaseEscrow(arId: string, dto: ReleaseEscrowDto) {
+    await this.prisma.escrow.update({
+      where: { id: dto.escrowId },
+      data: { escrowStatus: 'Released', releasedAt: new Date() },
+    });
+    await this.prisma.transaction.create({
+      data: {
+        txNumber: nextNumber('TX'),
+        txHash: fakeTxHash(),
+        arId,
+        escrowId: dto.escrowId,
+        txType: 'Escrow Released',
+        amount: dto.amount,
+        status: 'Confirmed',
+        blockNumber: fakeBlockNumber(),
+        network: 'Polygon',
+        fromAddress: dto.escrowWallet,
+        toAddress: '0xFinancier',
+      },
+    });
+    await this.prisma.settlementConfig.updateMany({
+      where: { arId },
+      data: {
+        repaymentStatus: 'Received',
+        settlementStatus: 'Awaiting Distribution',
+      },
+    });
+    await this.advanceStage(
+      arId,
+      'Financing Sent',
+      'Settlement Completed',
+      'Escrow released on-chain',
+    );
+  }
+
+  // ─── Distribute & close ───────────────────────────────────────────────────
+
+  async distributeSettlement(arId: string, dto: DistributeSettlementDto) {
+    const [financierWallet, merchantWallet] = await Promise.all([
+      this.prisma.wallet.findFirst({ where: { userId: DEMO_FINANCIER_ID } }),
+      this.prisma.wallet.findFirst({ where: { userId: dto.merchantId } }),
+    ]);
+
+    const finCredit = dto.financierPrincipal + dto.financierInterest;
+    if (financierWallet) {
+      await this.prisma.wallet.update({
+        where: { id: financierWallet.id },
+        data: { balance: { increment: finCredit } },
+      });
+    }
+    if (merchantWallet && dto.merchantResidual > 0) {
+      await this.prisma.wallet.update({
+        where: { id: merchantWallet.id },
+        data: { balance: { increment: dto.merchantResidual } },
+      });
+    }
+
+    const txInserts: Prisma.TransactionCreateManyInput[] = [
+      {
+        txNumber: nextNumber('TX'),
+        txHash: fakeTxHash(),
+        arId,
+        txType: 'Financier Settlement',
+        amount: finCredit,
+        status: 'Confirmed',
+        blockNumber: fakeBlockNumber(),
+        network: 'Polygon',
+        fromAddress: dto.settlementWallet,
+        toAddress: financierWallet?.walletAddress ?? '0xFinancier',
+      },
+    ];
+    if (dto.merchantResidual > 0) {
+      txInserts.push({
+        txNumber: nextNumber('TX'),
+        txHash: fakeTxHash(),
+        arId,
+        txType: 'Merchant Residual Payout',
+        amount: dto.merchantResidual,
+        status: 'Confirmed',
+        blockNumber: fakeBlockNumber(),
+        network: 'Polygon',
+        fromAddress: dto.settlementWallet,
+        toAddress: merchantWallet?.walletAddress ?? '0xMerchant',
+      });
+    }
+    if (dto.fee > 0) {
+      txInserts.push({
+        txNumber: nextNumber('TX'),
+        txHash: fakeTxHash(),
+        arId,
+        txType: 'Platform Fee',
+        amount: dto.fee,
+        status: 'Confirmed',
+        blockNumber: fakeBlockNumber(),
+        network: 'Polygon',
+        fromAddress: dto.settlementWallet,
+        toAddress: '0xTreasury',
+      });
+    }
+    await this.prisma.transaction.createMany({ data: txInserts });
+    await this.prisma.financingPosition.updateMany({
+      where: { arId },
+      data: { financingStatus: 'Settled', closedAt: new Date() },
+    });
+    await this.prisma.settlementConfig.updateMany({
+      where: { arId },
+      data: { settlementStatus: 'Distributed' },
+    });
+    await this.advanceStage(
+      arId,
+      'Settlement Completed',
+      'Closed',
+      'Settlement distributed, lifecycle closed',
+    );
+  }
+
+  async closePosition(arId: string) {
+    await this.prisma.financingPosition.updateMany({
+      where: { arId },
+      data: { financingStatus: 'Closed' },
+    });
+    await this.advanceStage(
+      arId,
+      'Settlement Completed',
+      'Closed',
+      'Position archived',
+    );
+  }
+}

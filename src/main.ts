@@ -5,6 +5,7 @@ import { CorsOptions } from '@nestjs/common/interfaces/external/cors-options.int
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { version } from '../package.json';
 import helmet from 'helmet';
+import { SnakeCaseInterceptor } from './common/interceptors/snake-case.interceptor';
 
 async function bootstrap() {
   const logger = new Logger('MAIN');
@@ -50,6 +51,9 @@ async function bootstrap() {
       forbidNonWhitelisted: true,
     }),
   );
+
+  // Global snake_case serialisation interceptor (Prisma returns camelCase)
+  app.useGlobalInterceptors(new SnakeCaseInterceptor());
 
   // Swagger
   const config = new DocumentBuilder()

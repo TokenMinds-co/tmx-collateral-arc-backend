@@ -9,6 +9,13 @@ import { JwtModule } from '@nestjs/jwt';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { APP_GUARD } from '@nestjs/core';
 import { HttpModule } from '@nestjs/axios';
+import { ARModule } from './ar/ar.module';
+import { TransactionsModule } from './transactions/transactions.module';
+import { EscrowsModule } from './escrows/escrows.module';
+import { WalletsModule } from './wallets/wallets.module';
+import { PositionsModule } from './positions/positions.module';
+import { AppUsersModule } from './app-users/app-users.module';
+import { PublicModule } from './public/public.module';
 
 @Module({
   imports: [
@@ -20,14 +27,21 @@ import { HttpModule } from '@nestjs/axios';
     }),
     ThrottlerModule.forRoot([
       {
-        ttl: 60_000, // time window in milliseconds (60 seconds)
-        limit: 20, // maximum number of requests within the time window
+        ttl: 60_000,
+        limit: 20,
       },
     ]),
     HttpModule,
     PrismaModule,
     UsersModule,
     HealthModule,
+    ARModule,
+    TransactionsModule,
+    EscrowsModule,
+    WalletsModule,
+    PositionsModule,
+    AppUsersModule,
+    PublicModule,
   ],
   controllers: [AppController],
   providers: [
