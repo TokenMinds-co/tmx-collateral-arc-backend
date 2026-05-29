@@ -107,6 +107,7 @@ export class SendFinancingDto {
   @ApiProperty() @Type(() => Number) @IsNumber() apr: number;
   @ApiPropertyOptional() @IsOptional() @IsString() escrowId?: string;
   @ApiPropertyOptional() @IsOptional() @IsString() fromStage?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() txHash?: string;
 }
 
 export class RecordRepaymentDto {

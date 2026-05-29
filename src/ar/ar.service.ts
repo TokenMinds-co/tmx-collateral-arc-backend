@@ -572,16 +572,56 @@ export class ARService {
         'en-US',
         { style: 'currency', currency: 'USD' },
       );
-      this.logger.log(
-        `[approveAndCreateRoute] Sending payment email to ${dto.buyerEmail} for AR ${dto.arNumber}`,
-      );
       try {
-        await this.resend.emails.send({
-          from:
-            process.env.FROM_EMAIL ?? 'TMX Collateral <onboarding@resend.dev>',
-          to: dto.buyerEmail,
-          subject: `Payment instructions for ${dto.arNumber}`,
-          html: `<!DOCTYPE html>
+        await this.sendPaymentInstructionsEmail({
+          email: dto.buyerEmail,
+          arNumber: dto.arNumber,
+          amountFormatted,
+          dueDate: dto.dueDate,
+          paymentLink,
+          logContext: 'approveAndCreateRoute',
+        });
+      } catch (emailErr: unknown) {
+        const msg =
+          emailErr instanceof Error ? emailErr.message : String(emailErr);
+        const stack = emailErr instanceof Error ? emailErr.stack : undefined;
+        this.logger.error(
+          `[approveAndCreateRoute] Failed to send payment email: ${msg}`,
+          stack,
+        );
+        // Non-fatal — the settlement config and token are already created
+      }
+    }
+
+    return { settlementWallet, escrowId };
+  }
+
+  // ─── Shared email helper ──────────────────────────────────────────────────
+
+  private async sendPaymentInstructionsEmail(params: {
+    email: string;
+    arNumber: string;
+    amountFormatted: string;
+    dueDate: string;
+    paymentLink: string;
+    logContext: string;
+  }): Promise<void> {
+    const {
+      email,
+      arNumber,
+      amountFormatted,
+      dueDate,
+      paymentLink,
+      logContext,
+    } = params;
+    this.logger.log(
+      `[${logContext}] Sending payment email to ${email} for AR ${arNumber}`,
+    );
+    await this.resend.emails.send({
+      from: process.env.FROM_EMAIL ?? 'TMX Collateral <onboarding@resend.dev>',
+      to: email,
+      subject: `Payment instructions for ${arNumber}`,
+      html: `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
@@ -606,49 +646,81 @@ export class ARService {
 <div class="card">
   <div class="logo">TMX Collateral</div>
   <h1>Payment Instructions</h1>
-  <p>You have an outstanding payment due under receivable <strong>${dto.arNumber}</strong>. Please use the link below to pay via USDC on Polygon.</p>
+  <p>You have an outstanding payment due under receivable <strong>${arNumber}</strong>. Please use the link below to pay via USDC on Arc Testnet.</p>
   <div style="text-align:center;padding:20px 0">
     <div style="font-size:13px;color:#71717a;margin-bottom:4px">Amount due</div>
     <div class="highlight">${amountFormatted}</div>
-    <div style="font-size:13px;color:#71717a;margin-top:8px">Due by ${dto.dueDate}</div>
+    <div style="font-size:13px;color:#71717a;margin-top:8px">Due by ${dueDate}</div>
   </div>
   <table class="table">
-    <tr><td>Receivable</td><td>${dto.arNumber}</td></tr>
+    <tr><td>Receivable</td><td>${arNumber}</td></tr>
     <tr><td>Amount</td><td>${amountFormatted}</td></tr>
-    <tr><td>Due date</td><td>${dto.dueDate}</td></tr>
-    <tr><td>Token</td><td>USDC (Polygon)</td></tr>
+    <tr><td>Due date</td><td>${dueDate}</td></tr>
+    <tr><td>Token / Network</td><td>USDC · Arc Testnet</td></tr>
   </table>
   <a href="${paymentLink}" class="btn">Pay Now →</a>
   <p class="note">
-    This link allows you to connect your wallet and pay in USDC directly on Polygon.
+    This link allows you to connect your wallet and pay in USDC directly on Arc Testnet.
     You can also view your payment history at any time using this link.
     If you have any questions, please contact your account manager.
   </p>
 </div>
 </body>
 </html>`,
-        });
-        this.logger.log(
-          `[approveAndCreateRoute] Payment email sent to ${dto.buyerEmail}`,
-        );
-      } catch (emailErr: unknown) {
-        const msg =
-          emailErr instanceof Error ? emailErr.message : String(emailErr);
-        const stack = emailErr instanceof Error ? emailErr.stack : undefined;
-        this.logger.error(
-          `[approveAndCreateRoute] Failed to send payment email: ${msg}`,
-          stack,
-        );
-        // Non-fatal — the settlement config and token are already created
-      }
-    }
-
-    return { settlementWallet, escrowId };
+    });
+    this.logger.log(`[${logContext}] Payment email sent to ${email}`);
   }
 
   // ─── Buyer notice & acknowledgement ──────────────────────────────────────
 
   async sendBuyerNotice(arId: string) {
+    const ar = await this.prisma.accountsReceivable.findUnique({
+      where: { id: arId },
+    });
+    if (!ar) throw new NotFoundException(`AR ${arId} not found`);
+
+    const settlement = await this.prisma.settlementConfig.findFirst({
+      where: { arId },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    if (settlement?.buyerEmail && settlement.paymentToken) {
+      const appUrl =
+        process.env.APP_URL ?? `http://localhost:${process.env.PORT ?? 8000}`;
+      const frontendUrl =
+        process.env.FRONTEND_URL ?? appUrl.replace(':8000', ':8080');
+      const paymentLink = `${frontendUrl}/pay/${settlement.paymentToken}`;
+      const amountFormatted = Number(ar.financingAmount).toLocaleString(
+        'en-US',
+        { style: 'currency', currency: 'USD' },
+      );
+      const dueDate =
+        settlement.dueDate?.toISOString().slice(0, 10) ??
+        ar.dueDate.toISOString().slice(0, 10);
+
+      try {
+        await this.sendPaymentInstructionsEmail({
+          email: settlement.buyerEmail,
+          arNumber: ar.arNumber,
+          amountFormatted,
+          dueDate,
+          paymentLink,
+          logContext: 'sendBuyerNotice',
+        });
+        await this.prisma.settlementConfig.update({
+          where: { id: settlement.id },
+          data: { paymentEmailSentAt: new Date() },
+        });
+      } catch (emailErr: unknown) {
+        const msg =
+          emailErr instanceof Error ? emailErr.message : String(emailErr);
+        this.logger.error(
+          `[sendBuyerNotice] Failed to send payment email: ${msg}`,
+        );
+        // Non-fatal — stage still advances
+      }
+    }
+
     await this.prisma.settlementConfig.updateMany({
       where: { arId },
       data: { noticeSentAt: new Date() },
@@ -797,14 +869,14 @@ export class ARService {
     await this.prisma.transaction.create({
       data: {
         txNumber: nextNumber('TX'),
-        txHash: fakeTxHash(),
+        txHash: dto.txHash ?? fakeTxHash(),
         arId,
         escrowId: dto.escrowId ?? null,
         txType: 'Financing Sent to Merchant',
         amount: dto.amount,
         status: 'Confirmed',
         blockNumber: fakeBlockNumber(),
-        network: 'Polygon',
+        network: 'Arc Testnet',
         fromAddress: financierWallet?.walletAddress ?? '0xFinancier',
         toAddress: merchantWallet?.walletAddress ?? '0xMerchant',
       },
@@ -821,6 +893,70 @@ export class ARService {
       'Financing Sent',
       'Capital transferred to merchant · awaiting buyer repayment',
     );
+  }
+
+  // ─── Resend buyer payment instructions ────────────────────────────────────
+
+  async resendBuyerInstructions(
+    arId: string,
+  ): Promise<{ sent: boolean; to: string }> {
+    const ar = await this.prisma.accountsReceivable.findUnique({
+      where: { id: arId },
+    });
+    if (!ar) throw new NotFoundException(`AR ${arId} not found`);
+
+    const settlement = await this.prisma.settlementConfig.findFirst({
+      where: { arId },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    if (!settlement?.buyerEmail) {
+      throw new BadRequestException('No buyer email on the settlement config.');
+    }
+    if (!settlement.paymentToken) {
+      throw new BadRequestException(
+        'Payment route not yet created. Approve the AR first.',
+      );
+    }
+
+    const appUrl =
+      process.env.APP_URL ?? `http://localhost:${process.env.PORT ?? 8000}`;
+    const frontendUrl =
+      process.env.FRONTEND_URL ?? appUrl.replace(':8000', ':8080');
+    const paymentLink = `${frontendUrl}/pay/${settlement.paymentToken}`;
+
+    const amountFormatted = Number(ar.financingAmount).toLocaleString('en-US', {
+      style: 'currency',
+      currency: 'USD',
+    });
+    const dueDate =
+      settlement.dueDate?.toISOString().slice(0, 10) ??
+      ar.dueDate.toISOString().slice(0, 10);
+
+    try {
+      await this.sendPaymentInstructionsEmail({
+        email: settlement.buyerEmail,
+        arNumber: ar.arNumber,
+        amountFormatted,
+        dueDate,
+        paymentLink,
+        logContext: 'resendBuyerInstructions',
+      });
+    } catch (emailErr: unknown) {
+      const msg =
+        emailErr instanceof Error ? emailErr.message : String(emailErr);
+      this.logger.error(
+        `[resendBuyerInstructions] Failed to resend payment email: ${msg}`,
+      );
+      throw new BadRequestException(`Failed to send email: ${msg}`);
+    }
+
+    await this.prisma.settlementConfig.update({
+      where: { id: settlement.id },
+      data: { paymentEmailSentAt: new Date() },
+    });
+
+    return { sent: true, to: settlement.buyerEmail };
   }
 
   // ─── Repayment + release ──────────────────────────────────────────────────

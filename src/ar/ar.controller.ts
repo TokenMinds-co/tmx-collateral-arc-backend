@@ -134,6 +134,12 @@ export class ARController {
     return this.arService.sendBuyerNotice(arId);
   }
 
+  @Post(':arId/resend-buyer-instructions')
+  @ApiOperation({ summary: 'Resend buyer payment instructions email' })
+  resendBuyerInstructions(@Param('arId') arId: string) {
+    return this.arService.resendBuyerInstructions(arId);
+  }
+
   @Post(':arId/buyer-acknowledge')
   @ApiOperation({ summary: 'Buyer acknowledges the receivable assignment' })
   buyerAcknowledge(@Param('arId') arId: string) {

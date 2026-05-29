@@ -344,7 +344,48 @@ export class PublicService {
       0,
     );
     const remaining = Math.max(0, Number(ar.financingAmount) - totalPaid);
+    const paidInFull = totalPaid >= Number(ar.financingAmount);
 
-    return { ok: true, total_paid: totalPaid, remaining };
+    // Auto-advance to Settlement Completed when buyer has repaid in full
+    if (paidInFull) {
+      const currentAR = await this.prisma.accountsReceivable.findUnique({
+        where: { id: ar.id },
+        select: { currentStage: true },
+      });
+      if (currentAR?.currentStage === ArStage.Financing_Sent) {
+        await this.prisma.$transaction([
+          this.prisma.accountsReceivable.update({
+            where: { id: ar.id },
+            data: { currentStage: ArStage.Settlement_Completed },
+          }),
+          this.prisma.stageEvent.create({
+            data: {
+              arId: ar.id,
+              fromStage: ArStage.Financing_Sent,
+              toStage: ArStage.Settlement_Completed,
+              actorRole: 'buyer',
+              note: `Buyer repayment received in full — ${totalPaid} USDC`,
+            },
+          }),
+        ]);
+        await this.prisma.settlementConfig.updateMany({
+          where: { arId: ar.id },
+          data: {
+            repaymentStatus: 'Received',
+            settlementStatus: 'Awaiting Distribution',
+          },
+        });
+        this.logger.log(
+          `[submitPayment] AR ${ar.arNumber} paid in full — advanced to Settlement Completed`,
+        );
+      }
+    }
+
+    return {
+      ok: true,
+      total_paid: totalPaid,
+      remaining,
+      paid_in_full: paidInFull,
+    };
   }
 }
