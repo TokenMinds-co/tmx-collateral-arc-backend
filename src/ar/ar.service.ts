@@ -494,7 +494,10 @@ export class ARService {
 
     const settlementWallet = fakeWalletAddress();
     const buyerWallet = fakeWalletAddress();
-    const instruction = `Send ${dto.financingAmount} USDC to ${settlementWallet} on or before ${dto.dueDate}. Reference: ${dto.arNumber}.`;
+    // Use the provided merchant payout address as the effective settlement wallet
+    const effectiveSettlementWallet =
+      dto.merchantPayoutAccount || settlementWallet;
+    const instruction = `Send ${dto.financingAmount} USDC to ${effectiveSettlementWallet} on or before ${dto.dueDate}. Reference: ${dto.arNumber}.`;
     const noa = `NOTICE OF ASSIGNMENT — Receivable ${dto.arNumber}. The merchant has assigned all rights to payment under this receivable to TMX Capital. All payments must be remitted to the address above on or before ${dto.dueDate}.`;
 
     let escrowId: string | null = null;
@@ -515,12 +518,21 @@ export class ARService {
       escrowId = esc.id;
     }
 
+    const paymentToken = randomBytes(32).toString('hex');
+    const appUrl =
+      process.env.APP_URL ?? `http://localhost:${process.env.PORT ?? 8000}`;
+    // Use the frontend origin for the payment page (strip port 8000 → assume
+    // frontend is on 3000 in dev; fall back to same origin if not configured)
+    const frontendUrl =
+      process.env.FRONTEND_URL ?? appUrl.replace(':8000', ':8080');
+    const paymentLink = `${frontendUrl}/pay/${paymentToken}`;
+
     await this.prisma.settlementConfig.create({
       data: {
         arId,
         settlementMethod:
           dto.settlementMethod === 'escrow' ? 'escrow' : 'payment_routing',
-        settlementWallet,
+        settlementWallet: dto.merchantPayoutAccount || settlementWallet,
         repaymentAccount: buyerWallet,
         buyerPaymentInstruction: instruction,
         noticeOfAssignment: noa,
@@ -533,6 +545,8 @@ export class ARService {
             : 'Routing Active',
         dueDate: new Date(dto.dueDate),
         routingRules: 'Sweep to financier on receipt; residual to merchant.',
+        paymentToken,
+        paymentEmailSentAt: dto.buyerEmail ? new Date() : null,
       },
     });
 
@@ -551,6 +565,84 @@ export class ARService {
       'Payment Route Ready',
       'Payment route created automatically',
     );
+
+    // Send payment link email to buyer if email was provided
+    if (dto.buyerEmail) {
+      const amountFormatted = Number(dto.financingAmount).toLocaleString(
+        'en-US',
+        { style: 'currency', currency: 'USD' },
+      );
+      this.logger.log(
+        `[approveAndCreateRoute] Sending payment email to ${dto.buyerEmail} for AR ${dto.arNumber}`,
+      );
+      try {
+        await this.resend.emails.send({
+          from:
+            process.env.FROM_EMAIL ?? 'TMX Collateral <onboarding@resend.dev>',
+          to: dto.buyerEmail,
+          subject: `Payment instructions for ${dto.arNumber}`,
+          html: `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Payment Instructions · TMX Collateral</title>
+<style>
+  *{box-sizing:border-box}
+  body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f4f4f5;margin:0;padding:32px 16px;color:#09090b}
+  .card{background:#fff;border-radius:12px;max-width:560px;margin:0 auto;padding:40px 36px;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+  .logo{font-size:16px;font-weight:700;color:#18181b;letter-spacing:-.5px;margin-bottom:32px}
+  h1{font-size:20px;font-weight:600;margin:0 0 8px}
+  p{font-size:14px;color:#52525b;line-height:1.6;margin:0 0 12px}
+  .table{width:100%;border-collapse:collapse;margin:20px 0;font-size:14px}
+  .table td{padding:8px 0;border-bottom:1px solid #f4f4f5;color:#3f3f46}
+  .table td:last-child{text-align:right;font-weight:500;color:#18181b}
+  .btn{display:block;width:100%;text-align:center;padding:14px 20px;background:#18181b;color:#fff;border-radius:8px;text-decoration:none;font-size:15px;font-weight:600;margin:24px 0}
+  .note{font-size:12px;color:#a1a1aa;margin-top:24px;line-height:1.6}
+  .highlight{font-size:24px;font-weight:700;color:#18181b}
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="logo">TMX Collateral</div>
+  <h1>Payment Instructions</h1>
+  <p>You have an outstanding payment due under receivable <strong>${dto.arNumber}</strong>. Please use the link below to pay via USDC on Polygon.</p>
+  <div style="text-align:center;padding:20px 0">
+    <div style="font-size:13px;color:#71717a;margin-bottom:4px">Amount due</div>
+    <div class="highlight">${amountFormatted}</div>
+    <div style="font-size:13px;color:#71717a;margin-top:8px">Due by ${dto.dueDate}</div>
+  </div>
+  <table class="table">
+    <tr><td>Receivable</td><td>${dto.arNumber}</td></tr>
+    <tr><td>Amount</td><td>${amountFormatted}</td></tr>
+    <tr><td>Due date</td><td>${dto.dueDate}</td></tr>
+    <tr><td>Token</td><td>USDC (Polygon)</td></tr>
+  </table>
+  <a href="${paymentLink}" class="btn">Pay Now →</a>
+  <p class="note">
+    This link allows you to connect your wallet and pay in USDC directly on Polygon.
+    You can also view your payment history at any time using this link.
+    If you have any questions, please contact your account manager.
+  </p>
+</div>
+</body>
+</html>`,
+        });
+        this.logger.log(
+          `[approveAndCreateRoute] Payment email sent to ${dto.buyerEmail}`,
+        );
+      } catch (emailErr: unknown) {
+        const msg =
+          emailErr instanceof Error ? emailErr.message : String(emailErr);
+        const stack = emailErr instanceof Error ? emailErr.stack : undefined;
+        this.logger.error(
+          `[approveAndCreateRoute] Failed to send payment email: ${msg}`,
+          stack,
+        );
+        // Non-fatal — the settlement config and token are already created
+      }
+    }
+
     return { settlementWallet, escrowId };
   }
 

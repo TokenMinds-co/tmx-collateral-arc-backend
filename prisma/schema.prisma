@@ -254,6 +254,8 @@ model SettlementConfig {
   buyerDisputeReason      String?          @map("buyer_dispute_reason")
   noticeOfAssignment      String?          @map("notice_of_assignment")
   buyerEmail              String?          @map("buyer_email")
+  paymentToken            String?          @unique @map("payment_token")
+  paymentEmailSentAt      DateTime?        @map("payment_email_sent_at") @db.Timestamptz(6)
   createdAt               DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt               DateTime         @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 

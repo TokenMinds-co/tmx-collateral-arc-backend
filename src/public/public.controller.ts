@@ -4,6 +4,7 @@ import {
   Get,
   Headers,
   HttpCode,
+  NotFoundException,
   Options,
   Param,
   Post,
@@ -23,6 +24,12 @@ class EscrowFundedDto {
   @ApiProperty() @IsString() escrow_number: string;
   @ApiProperty() @Type(() => Number) @IsNumber() @Min(0.01) amount: number;
   @ApiPropertyOptional() @IsOptional() @IsString() tx_hash?: string;
+}
+
+class SubmitPaymentDto {
+  @ApiProperty() @IsString() tx_hash: string;
+  @ApiProperty() @Type(() => Number) @IsNumber() @Min(0.01) amount: number;
+  @ApiProperty() @IsString() from_address: string;
 }
 
 @ApiTags('Public')
@@ -82,5 +89,30 @@ export class PublicController {
       this.arService,
     );
     res.type('html').send(html);
+  }
+
+  // ─── Buyer payment page ───────────────────────────────────────────────────
+
+  @Get('pay/:token')
+  @ApiOperation({ summary: 'Get payment details for a buyer payment link' })
+  async getPaymentDetails(@Param('token') token: string) {
+    const data = await this.svc.getPaymentDetails(token);
+    if (!data) throw new NotFoundException('Payment link not found or expired');
+    return data;
+  }
+
+  @Post('pay/:token/submit')
+  @HttpCode(200)
+  @ApiOperation({ summary: 'Record a USDC repayment from buyer' })
+  async submitPayment(
+    @Param('token') token: string,
+    @Body() dto: SubmitPaymentDto,
+  ) {
+    return this.svc.submitPayment(
+      token,
+      dto.tx_hash,
+      dto.amount,
+      dto.from_address,
+    );
   }
 }

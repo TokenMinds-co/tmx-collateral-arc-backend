@@ -235,4 +235,116 @@ export class PublicService {
       );
     }
   }
+
+  // ─── Buyer payment page ───────────────────────────────────────────────────
+
+  async getPaymentDetails(token: string) {
+    this.logger.log(`[getPaymentDetails] token=${token.slice(0, 8)}…`);
+
+    const settlement = await this.prisma.settlementConfig.findUnique({
+      where: { paymentToken: token },
+      include: { ar: true },
+    });
+
+    if (!settlement) {
+      this.logger.warn(
+        `[getPaymentDetails] Token not found: ${token.slice(0, 8)}…`,
+      );
+      return null;
+    }
+
+    const ar = settlement.ar;
+
+    // Sum all buyer repayment transactions
+    const repayments = await this.prisma.transaction.findMany({
+      where: { arId: ar.id, txType: 'buyer_repayment' },
+      orderBy: { createdAt: 'asc' },
+    });
+
+    const totalPaid = repayments.reduce(
+      (sum, tx) => sum + Number(tx.amount),
+      0,
+    );
+    const remaining = Math.max(0, Number(ar.financingAmount) - totalPaid);
+
+    return {
+      ar_number: ar.arNumber,
+      buyer_name: ar.buyerName,
+      invoice_amount: Number(ar.invoiceAmount),
+      financing_amount: Number(ar.financingAmount),
+      due_date: ar.dueDate.toISOString().slice(0, 10),
+      merchant_wallet: settlement.settlementWallet,
+      total_paid: totalPaid,
+      remaining,
+      transactions: repayments.map((tx) => ({
+        tx_hash: tx.txHash,
+        amount: Number(tx.amount),
+        from_address: tx.fromAddress,
+        created_at: tx.createdAt.toISOString(),
+        status: tx.status,
+      })),
+    };
+  }
+
+  async submitPayment(
+    token: string,
+    txHash: string,
+    amount: number,
+    fromAddress: string,
+  ) {
+    this.logger.log(
+      `[submitPayment] token=${token.slice(0, 8)}… txHash=${txHash.slice(0, 12)}… amount=${amount}`,
+    );
+
+    const settlement = await this.prisma.settlementConfig.findUnique({
+      where: { paymentToken: token },
+      include: { ar: true },
+    });
+
+    if (!settlement) {
+      throw new NotFoundException('Payment link not found');
+    }
+
+    const ar = settlement.ar;
+
+    // Idempotency: skip if this txHash was already recorded
+    const existing = await this.prisma.transaction.findFirst({
+      where: { txHash, txType: 'buyer_repayment' },
+    });
+    if (existing) {
+      this.logger.warn(
+        `[submitPayment] txHash ${txHash.slice(0, 12)}… already recorded — skipping`,
+      );
+    } else {
+      await this.prisma.transaction.create({
+        data: {
+          txNumber: nextNumber('TX'),
+          txHash,
+          arId: ar.id,
+          txType: 'buyer_repayment',
+          amount,
+          status: 'Confirmed',
+          blockNumber: fakeBlockNumber(),
+          network: 'Polygon',
+          fromAddress,
+          toAddress: settlement.settlementWallet,
+        },
+      });
+      this.logger.log(
+        `[submitPayment] Recorded repayment ${amount} USDC for AR ${ar.arNumber}`,
+      );
+    }
+
+    // Recalculate totals
+    const repayments = await this.prisma.transaction.findMany({
+      where: { arId: ar.id, txType: 'buyer_repayment' },
+    });
+    const totalPaid = repayments.reduce(
+      (sum, tx) => sum + Number(tx.amount),
+      0,
+    );
+    const remaining = Math.max(0, Number(ar.financingAmount) - totalPaid);
+
+    return { ok: true, total_paid: totalPaid, remaining };
+  }
 }

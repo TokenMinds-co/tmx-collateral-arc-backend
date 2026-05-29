@@ -22,7 +22,7 @@ async function main() {
       role: 'financer',
       companyName: 'TMX Capital',
       email: 'financer@tokenminds.co',
-      walletAddress: '0xF1111111111111111111111111111111111111F1',
+      walletAddress: '0x2073114ccee10dec5fe5a93438cc5204a3ecacb2',
     },
   });
 
@@ -34,7 +34,7 @@ async function main() {
       role: 'merchant',
       companyName: 'Helios Exports Ltd.',
       email: 'merchant@tokenminds.co',
-      walletAddress: '0xA2222222222222222222222222222222222222A2',
+      walletAddress: '0x0f22f0f1c70b0277dee7f0ff1ac480cb594ca450',
     },
   });
 
@@ -46,7 +46,7 @@ async function main() {
     await prisma.wallet.create({
       data: {
         userId: DEMO_FINANCIER_ID,
-        walletAddress: '0xF1111111111111111111111111111111111111F1',
+        walletAddress: '0x2073114ccee10dec5fe5a93438cc5204a3ecacb2',
         stablecoin: 'USDC',
         network: 'Polygon',
         balance: 500000,
@@ -61,7 +61,7 @@ async function main() {
     await prisma.wallet.create({
       data: {
         userId: DEMO_MERCHANT_HELIOS_ID,
-        walletAddress: '0xA2222222222222222222222222222222222222A2',
+        walletAddress: '0x0f22f0f1c70b0277dee7f0ff1ac480cb594ca450',
         stablecoin: 'USDC',
         network: 'Polygon',
         balance: 12500,
