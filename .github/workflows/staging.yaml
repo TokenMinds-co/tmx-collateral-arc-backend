@@ -1,0 +1,380 @@
+name: Staging - 2-Phase Terraform Deploy (OIDC + ECR + App Runner)
+
+on:
+  push:
+    branches:
+      - staging
+    paths:
+      - 'terraform/**'
+      - '**/*.tf'
+      - '.github/workflows/staging.yaml'
+      - 'Dockerfile'
+      - 'src/**'
+  pull_request:
+    branches:
+      - staging
+    paths:
+      - 'terraform/**'
+      - '**/*.tf'
+      - '.github/workflows/staging.yaml'
+      - 'Dockerfile'
+      - 'src/**'
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'Select action'
+        type: choice
+        required: true
+        options: [plan-apply, destroy]
+        default: plan-apply
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  # Terraform root directories (2-phase)
+  TF_DIR_INFRA: terraform/infra
+  TF_DIR_APP: terraform/push
+  TF_IN_AUTOMATION: true
+
+  # Remote state bucket name (should match your backend config)
+  STATE_BUCKET: terraform-state-360143718047
+
+concurrency:
+  group: terraform-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # -------------------------
+  # Phase 1: INFRA - PLAN
+  # -------------------------
+  plan_infra:
+    name: Phase 1 - Terraform Plan (infra)
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+    if: github.event_name != 'workflow_dispatch' || github.event.inputs.action == 'plan-apply'
+    outputs:
+      infra_plan_artifact: ${{ steps.meta.outputs.infra_plan_artifact }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ secrets.AWS_DEFAULT_REGION }}
+
+      # Optional safety net: ensure backend bucket exists (for init)
+      - name: Ensure backend bucket exists (optional)
+        shell: bash
+        run: |
+          if ! aws s3api head-bucket --bucket "$STATE_BUCKET" 2>/dev/null; then
+            echo "Creating state bucket $STATE_BUCKET..."
+            aws s3api create-bucket --bucket "$STATE_BUCKET" --region "$AWS_REGION" \
+              --create-bucket-configuration LocationConstraint="$AWS_REGION"
+            aws s3api put-bucket-versioning --bucket "$STATE_BUCKET" \
+              --versioning-configuration Status=Enabled
+            echo "State bucket created and versioning enabled."
+          else
+            echo "State bucket $STATE_BUCKET already exists."
+          fi
+
+      - name: Terraform Init (infra)
+        working-directory: ${{ env.TF_DIR_INFRA }}
+        run: terraform init -input=false
+
+      - name: Terraform Format Check (infra)
+        working-directory: ${{ env.TF_DIR_INFRA }}
+        run: terraform fmt -check
+        continue-on-error: true
+
+      - name: Terraform Validate (infra)
+        working-directory: ${{ env.TF_DIR_INFRA }}
+        run: terraform validate
+
+      - name: Terraform Plan (infra)
+        working-directory: ${{ env.TF_DIR_INFRA }}
+        shell: bash
+        env:
+          TF_VAR_db_name: ${{ secrets.DB_NAME }}
+          TF_VAR_db_username: ${{ secrets.DB_USERNAME }}
+          TF_VAR_db_password: ${{ secrets.DB_PASSWORD }}
+          TF_VAR_fingerprint: ${{ secrets.FINGERPRINT }}
+          TF_VAR_project_name: ${{ secrets.PROJECT_NAME }}
+        run: |
+          terraform plan -input=false -out=tfplan-infra
+
+      - name: Meta
+        id: meta
+        run: echo "infra_plan_artifact=tfplan-infra-${{ github.sha }}" >> $GITHUB_OUTPUT
+
+      - name: Upload plan artifact (infra)
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-infra-${{ github.sha }}
+          path: ${{ env.TF_DIR_INFRA }}/tfplan-infra
+
+  # -------------------------
+  # Phase 1: INFRA - APPLY (approved)
+  # -------------------------
+  apply_infra:
+    name: Phase 1 - Terraform Apply (infra) [approval]
+    needs: plan_infra
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+    # do not apply on PRs; allow on push or manual action=plan-apply
+    if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || github.event.inputs.action == 'plan-apply')
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ secrets.AWS_DEFAULT_REGION }}
+
+      - name: Terraform Init (infra)
+        working-directory: ${{ env.TF_DIR_INFRA }}
+        run: terraform init -input=false
+
+      - name: Download plan artifact (infra)
+        uses: actions/download-artifact@v4
+        with:
+          name: tfplan-infra-${{ github.sha }}
+          path: ${{ env.TF_DIR_INFRA }}
+
+      - name: Terraform Apply (infra)
+        working-directory: ${{ env.TF_DIR_INFRA }}
+        env:
+          TF_VAR_db_name: ${{ secrets.DB_NAME }}
+          TF_VAR_db_username: ${{ secrets.DB_USERNAME }}
+          TF_VAR_db_password: ${{ secrets.DB_PASSWORD }}
+          TF_VAR_fingerprint: ${{ secrets.FINGERPRINT }}
+          TF_VAR_project_name: ${{ secrets.PROJECT_NAME }}
+        run: terraform apply -input=false tfplan-infra
+
+  # -------------------------
+  # Build & Push Docker Image to ECR
+  # -------------------------
+  build_push_image:
+    name: Build & Push Image (ECR)
+    needs: apply_infra
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+    # Only after infra apply (so ECR exists)
+    if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || github.event.inputs.action == 'plan-apply')
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ secrets.AWS_DEFAULT_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build, tag, and push image
+        shell: bash
+        env:
+          ECR_REPO_URL: ${{ steps.login-ecr.outputs.registry }}/${{ secrets.PROJECT_NAME }}-repository
+          PROJECT_NAME: ${{ secrets.PROJECT_NAME }}
+        run: |
+          echo "Using ECR repo: $ECR_REPO_URL"
+          docker build -t $PROJECT_NAME .
+          docker tag $PROJECT_NAME:latest "$ECR_REPO_URL:latest"
+          docker push "$ECR_REPO_URL:latest"
+
+  # -------------------------
+  # Phase 2: APP - PLAN (uses the pushed image tag)
+  # -------------------------
+  plan_app:
+    name: Phase 2 - Terraform Plan (app)
+    needs: build_push_image
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+    if: github.event_name != 'workflow_dispatch' || github.event.inputs.action == 'plan-apply'
+    outputs:
+      app_plan_artifact: ${{ steps.meta.outputs.app_plan_artifact }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ secrets.AWS_DEFAULT_REGION }}
+
+      - name: Terraform Init (app)
+        working-directory: ${{ env.TF_DIR_APP }}
+        run: terraform init -input=false
+
+      - name: Terraform Validate (app)
+        working-directory: ${{ env.TF_DIR_APP }}
+        run: terraform validate
+
+      - name: Terraform Plan (app)
+        working-directory: ${{ env.TF_DIR_APP }}
+        shell: bash
+        env:
+          TF_VAR_db_name: ${{ secrets.DB_NAME }}
+          TF_VAR_db_username: ${{ secrets.DB_USERNAME }}
+          TF_VAR_db_password: ${{ secrets.DB_PASSWORD }}
+          TF_VAR_fingerprint: ${{ secrets.FINGERPRINT }}
+          TF_VAR_project_name: ${{ secrets.PROJECT_NAME }}
+        run: |
+          terraform plan -input=false -out=tfplan-app
+
+      - name: Meta
+        id: meta
+        run: echo "app_plan_artifact=tfplan-app-${{ github.sha }}" >> $GITHUB_OUTPUT
+
+      - name: Upload plan artifact (app)
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-app-${{ github.sha }}
+          path: ${{ env.TF_DIR_APP }}/tfplan-app
+
+  # -------------------------
+  # Phase 2: APP - APPLY (approved)
+  # -------------------------
+  apply_app:
+    name: Phase 2 - Terraform Apply (app) [approval]
+    needs: plan_app
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+    if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || github.event.inputs.action == 'plan-apply')
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ secrets.AWS_DEFAULT_REGION }}
+
+      - name: Terraform Init (app)
+        working-directory: ${{ env.TF_DIR_APP }}
+        run: terraform init -input=false
+
+      - name: Download plan artifact (app)
+        uses: actions/download-artifact@v4
+        with:
+          name: tfplan-app-${{ github.sha }}
+          path: ${{ env.TF_DIR_APP }}
+
+      - name: Terraform Apply (app)
+        working-directory: ${{ env.TF_DIR_APP }}
+        env:
+          TF_VAR_db_name: ${{ secrets.DB_NAME }}
+          TF_VAR_db_username: ${{ secrets.DB_USERNAME }}
+          TF_VAR_db_password: ${{ secrets.DB_PASSWORD }}
+          TF_VAR_fingerprint: ${{ secrets.FINGERPRINT }}
+          TF_VAR_project_name: ${{ secrets.PROJECT_NAME }}
+        run: terraform apply -input=false tfplan-app
+
+  # -------------------------
+  # Send Slack Deployment Summary
+  # -------------------------
+  send-slack-deployment-summary:
+    name: Send Slack Deployment Summary
+    needs: apply_app
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+    if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || github.event.inputs.action == 'plan-apply')
+    steps:
+      - name: Send deployment summary to Slack
+        env:
+          SLACK_WEBHOOK: ${{ secrets.SLACK_WH_DEPLOYMENT_LOGS }}
+        run: |
+          PROJECT_URL="https://github.com/${{ github.repository }}"
+          PROJECT_NAME="${{ github.repository }}"
+          BRANCH_OR_TAG="${{ github.ref_name }}"
+          OPERATOR_NAME="${{ github.actor }}"
+          OPERATOR_URL="https://github.com/${{ github.actor }}"
+          LATEST_COMMIT="${{ github.sha }}"
+          LATEST_COMMIT_SHORT=$(echo "$LATEST_COMMIT" | cut -c1-7)
+          TIMESTAMP=$(date -u '+%d %b %Y %H:%M:%S UTC')
+          COMMIT_URL="https://github.com/${{ github.repository }}/commit/${LATEST_COMMIT}"
+          PAYLOAD=$(jq -n --arg text ":rocket: *Deployment Summary*
+          *Project:* <${PROJECT_URL}|${PROJECT_NAME}>
+          *Branch/Tag:* \`${BRANCH_OR_TAG}\`
+          *Operator:* <${OPERATOR_URL}|${OPERATOR_NAME}>
+          *Latest Commit:* <${COMMIT_URL}|${LATEST_COMMIT_SHORT}>
+          *Timestamp:* ${TIMESTAMP}
+          *Status:* Successfully deployed to staging" '{text: $text}')
+          curl -X POST -H 'Content-type: application/json' --data "$PAYLOAD" "$SLACK_WEBHOOK"
+
+  # -------------------------
+  # Optional: Destroy (manual)
+  # -------------------------
+  destroy:
+    name: Terraform Destroy (manual) [approval]
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'destroy'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ secrets.AWS_DEFAULT_REGION }}
+
+      - name: Destroy app first
+        working-directory: ${{ env.TF_DIR_APP }}
+        shell: bash
+        env:
+          TF_VAR_db_name: ${{ secrets.DB_NAME }}
+          TF_VAR_db_username: ${{ secrets.DB_USERNAME }}
+          TF_VAR_db_password: ${{ secrets.DB_PASSWORD }}
+          TF_VAR_fingerprint: ${{ secrets.FINGERPRINT }}
+          TF_VAR_project_name: ${{ secrets.PROJECT_NAME }}
+        run: |
+          terraform init -input=false
+          terraform destroy -input=false -auto-approve
+
+      - name: Destroy infra last
+        working-directory: ${{ env.TF_DIR_INFRA }}
+        shell: bash
+        env:
+          TF_VAR_db_name: ${{ secrets.DB_NAME }}
+          TF_VAR_db_username: ${{ secrets.DB_USERNAME }}
+          TF_VAR_db_password: ${{ secrets.DB_PASSWORD }}
+          TF_VAR_fingerprint: ${{ secrets.FINGERPRINT }}
+          TF_VAR_project_name: ${{ secrets.PROJECT_NAME }}
+        run: |
+          terraform init -input=false
+          terraform destroy -input=false -auto-approve

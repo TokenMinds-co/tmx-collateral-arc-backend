@@ -1,0 +1,130 @@
+name: Production Quality Check
+
+on:
+  push:
+    tags:
+      - 'prod*'
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_tag: ${{ steps.get_sha.outputs.tag_name }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Get commit SHA
+        id: get_sha
+        run: |
+          echo "short_sha=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
+          echo "full_sha=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
+          echo "tag_name=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Lowercase repository owner
+        id: lowercase
+        run: echo "owner=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> $GITHUB_OUTPUT
+
+      - name: Extract metadata for Docker
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ steps.lowercase.outputs.owner }}/template-backend
+          tags: |
+            type=ref,event=tag
+            type=sha,prefix=,format=short
+            type=raw,value=production-latest
+            type=raw,value=${{ steps.get_sha.outputs.tag_name }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            COMMIT_SHA=${{ steps.get_sha.outputs.short_sha }}
+        env:
+          # Ensure repository name is lowercase for Docker registry
+          DOCKER_BUILDKIT: 1
+
+  deploy:
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    environment: main-production
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v2
+
+      - name: Create .env file
+        run: |
+          cat > .env << EOF
+          # App Configuration
+          PORT=${{ secrets.PORT }}
+          DATABASE_URL=${{ secrets.DATABASE_URL }}
+          FINGERPRINT=${{ secrets.FINGERPRINT }}
+          EOF
+
+      - name: Create database.env file
+        run: |
+          cat > database.env << EOF
+          # PostgreSQL Database Configuration
+          POSTGRES_USER=${{ secrets.POSTGRES_USER }}
+          POSTGRES_PASSWORD=${{ secrets.POSTGRES_PASSWORD }}
+          POSTGRES_DB=${{ secrets.POSTGRES_DB }}
+
+          # Additional PostgreSQL configurations
+          POSTGRES_INITDB_ARGS=${{ vars.POSTGRES_INITDB_ARGS }}
+
+          # Timezone configuration
+          TZ=${{ vars.TZ }}
+          EOF
+
+      - name: Copy env files to server
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USERNAME }}
+          key: ${{ secrets.SSH_PK }}
+          source: '.env,database.env'
+          target: 'templates/backend'
+          overwrite: true
+          debug: false
+
+      - name: SSH Deploy
+        uses: appleboy/ssh-action@v0.1.6
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USERNAME }}
+          key: ${{ secrets.SSH_PK }}
+          debug: false
+          script: |
+            cd templates/backend
+            git fetch --tags
+            git restore .
+            git checkout -- "${{ github.ref_name }}"
+            echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+            REPO_OWNER_LOWER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+            docker pull "ghcr.io/${REPO_OWNER_LOWER}/template-backend:${{ needs.build-and-push.outputs.image_tag }}"
+            IMAGE_NAME="ghcr.io/${REPO_OWNER_LOWER}/template-backend" IMAGE_TAG="${{ needs.build-and-push.outputs.image_tag }}" docker compose -f docker-compose-production.yml up -d --remove-orphans

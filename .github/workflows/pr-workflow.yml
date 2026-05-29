@@ -1,0 +1,205 @@
+name: Quality Check
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+    types: [opened, synchronize, reopened]
+
+env:
+  SONAR_PROJECT_KEY: 'devs-template-nestjs-backend' # CHANGE TO YOUR PROJECT KEY
+  SONAR_TOKEN: ${{ secrets.SONARQUBE_TOKEN }}
+  SONAR_HOST_URL: ${{ secrets.SONARQUBE_HOST_URL }}
+  SONARQUBE_GITHUB_ACTION_TOKEN: ${{ secrets.SONARQUBE_GITHUB_ACTION_TOKEN }}
+  SONARQUBE_BADGE_TOKEN: ${{ secrets.SONARQUBE_BADGE_TOKEN }}
+
+jobs:
+  quality_check:
+    name: SonarQube Analysis
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+          #-----------------------------------------------------------------#
+          # Add custom workflow from installation, test, lint, and coverage #
+          #-----------------------------------------------------------------#
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v3
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Generate Prisma Client
+        run: pnpm prisma generate
+
+      - name: Run tests with coverage
+        run: pnpm test:cov
+
+      - name: Build application
+        run: pnpm build
+
+      - name: SonarQube Scan
+        uses: sonarsource/sonarqube-scan-action@v6
+        with:
+          args: >-
+            -Dsonar.projectKey=${{ env.SONAR_PROJECT_KEY }}
+        env:
+          SONAR_TOKEN: ${{ secrets.SONARQUBE_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONARQUBE_HOST_URL }}
+
+  quality_report:
+    name: Post Quality Report
+    needs: quality_check
+    if: always()
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Get SonarQube Quality Gate Status
+        run: |
+          for i in {1..10}; do
+            STATUS=$(curl -s -u "$SONARQUBE_GITHUB_ACTION_TOKEN:" "$SONAR_HOST_URL/api/qualitygates/project_status?projectKey=$SONAR_PROJECT_KEY" | jq -r '.projectStatus.status')
+            if [ "$STATUS" != "IN_PROGRESS" ]; then
+              echo "quality_gate_status=$STATUS" >> $GITHUB_ENV
+              break
+            fi
+            echo "Waiting for SonarQube analysis... ($i/10)"
+            sleep 15
+          done
+
+          QUALITY_GATE_STATUS=$(curl -s -u "$SONARQUBE_GITHUB_ACTION_TOKEN:" "$SONAR_HOST_URL/api/qualitygates/project_status?projectKey=$SONAR_PROJECT_KEY" | jq -r '.projectStatus.status')
+          echo "Quality Gate Status: $QUALITY_GATE_STATUS"
+          echo "quality_gate_status=$QUALITY_GATE_STATUS" >> $GITHUB_ENV
+
+      - name: Check for CRITICAL/BLOCKER issues
+        id: detect_critical_blocker
+        run: |
+          set -euo pipefail
+          echo "Querying SonarQube for CRITICAL and BLOCKER issues..."
+          URL="$SONAR_HOST_URL/api/issues/search?componentKeys=$SONAR_PROJECT_KEY&severities=CRITICAL,BLOCKER&resolved=false&ps=100&p=1"
+          echo "URL: $URL"
+          HTTP=$(curl -s -u "$SONARQUBE_GITHUB_ACTION_TOKEN:" -w "%{http_code}" -o /tmp/critical_blocker.json "$URL" || true)
+          echo "HTTP status: $HTTP"
+          if [ "$HTTP" != "200" ]; then
+            echo "Failed to query issues; dumping /tmp/critical_blocker.json"; cat /tmp/critical_blocker.json || true
+            TOTAL=0
+          else
+            echo "Response from API:"; cat /tmp/critical_blocker.json || true
+            TOTAL=$(jq -r '.total // .paging.total // ( (.issues // []) | length ) // 0' /tmp/critical_blocker.json)
+            ISSUES_LEN=$(jq -r '(.issues // []) | length' /tmp/critical_blocker.json)
+            echo "Parsed total: $TOTAL, issues array length: $ISSUES_LEN"
+          fi
+          echo "Found $TOTAL critical/blocker issues"
+          if [ "$TOTAL" -gt 0 ]; then
+            echo "Sample issues (up to 10):"
+            jq -r '(.issues // []) | .[] | "\(.key) \(.severity) \(.type) \(.rule) \(.component):\(.line) - \(.message)"' /tmp/critical_blocker.json | head -n 10 || true
+            echo "issues_found=true" >> $GITHUB_OUTPUT
+            echo "issues_total=$TOTAL" >> $GITHUB_OUTPUT
+            echo "ISSUES_FOUND=true" >> $GITHUB_ENV
+            echo "ISSUES_TOTAL=$TOTAL" >> $GITHUB_ENV
+          else
+            echo "issues_found=false" >> $GITHUB_OUTPUT
+            echo "ISSUES_FOUND=false" >> $GITHUB_ENV
+          fi
+
+      - name: Check for HOTSPOTS to review
+        id: detect_hotspots
+        run: |
+          set -euo pipefail
+          echo "Querying SonarQube for HOTSPOTS with status TO_REVIEW..."
+          PS=100
+          URL="$SONAR_HOST_URL/api/hotspots/search?projectKey=$SONAR_PROJECT_KEY&status=TO_REVIEW&ps=$PS&p=1"
+          echo "URL: $URL"
+          HTTP=$(curl -s -u "$SONARQUBE_GITHUB_ACTION_TOKEN:" -w "%{http_code}" -o /tmp/hotspots.json "$URL" || true)
+          echo "HTTP status: $HTTP"
+          if [ "$HTTP" != "200" ]; then
+            echo "Failed to query hotspots; dumping /tmp/hotspots.json"; cat /tmp/hotspots.json || true
+            HOTSPOTS_TOTAL=0
+            HOTSPOTS_LEN=0
+          else
+            echo "Response from API:"; cat /tmp/hotspots.json || true
+            HOTSPOTS_TOTAL=$(jq -r '.paging.total // 0' /tmp/hotspots.json)
+            HOTSPOTS_LEN=$(jq -r '(.hotspots // []) | length' /tmp/hotspots.json)
+            echo "Parsed hotspots total: $HOTSPOTS_TOTAL, hotspots array length: $HOTSPOTS_LEN"
+          fi
+          echo "Found $HOTSPOTS_TOTAL hotspots to review"
+          if [ "$HOTSPOTS_TOTAL" -gt 0 ]; then
+            echo "Sample hotspots (up to 10):"
+            jq -r '(.hotspots // []) | .[] | "\(.key) \(.component):\(.line) - \(.message) (status: \(.status))"' /tmp/hotspots.json | head -n 10 || true
+            echo "hotspots_found=true" >> $GITHUB_OUTPUT
+            echo "hotspots_total=$HOTSPOTS_TOTAL" >> $GITHUB_OUTPUT
+            echo "HOTSPOTS_FOUND=true" >> $GITHUB_ENV
+            echo "HOTSPOTS_TOTAL=$HOTSPOTS_TOTAL" >> $GITHUB_ENV
+          else
+            echo "hotspots_found=false" >> $GITHUB_OUTPUT
+            echo "HOTSPOTS_FOUND=false" >> $GITHUB_ENV
+          fi
+
+      - name: Create PR Comment with SonarQube Results
+        if: github.event_name == 'pull_request'
+        uses: peter-evans/create-or-update-comment@71345be0265236311c031f5c7866368bd1eff043 #v4
+        with:
+          issue-number: ${{ github.event.pull_request.number }}
+          body: |
+            ## SonarQube Quality Measures
+
+            [![Quality Gate Status](${{ env.SONAR_HOST_URL }}/api/project_badges/measure?project=${{ env.SONAR_PROJECT_KEY }}&metric=alert_status&token=${{ env.SONARQUBE_BADGE_TOKEN }})](${{ env.SONAR_HOST_URL }}/dashboard?id=${{ env.SONAR_PROJECT_KEY }})
+            [![Reliability Rating](${{ env.SONAR_HOST_URL }}/api/project_badges/measure?project=${{ env.SONAR_PROJECT_KEY }}&metric=reliability_rating&token=${{ env.SONARQUBE_BADGE_TOKEN }})](${{ env.SONAR_HOST_URL }}/dashboard?id=${{ env.SONAR_PROJECT_KEY }})
+            [![Security Rating](${{ env.SONAR_HOST_URL }}/api/project_badges/measure?project=${{ env.SONAR_PROJECT_KEY }}&metric=security_rating&token=${{ env.SONARQUBE_BADGE_TOKEN }})](${{ env.SONAR_HOST_URL }}/dashboard?id=${{ env.SONAR_PROJECT_KEY }})
+            [![Vulnerabilities](${{ env.SONAR_HOST_URL }}/api/project_badges/measure?project=${{ env.SONAR_PROJECT_KEY }}&metric=vulnerabilities&token=${{ env.SONARQUBE_BADGE_TOKEN }})](${{ env.SONAR_HOST_URL }}/dashboard?id=${{ env.SONAR_PROJECT_KEY }})
+            [![Bugs](${{ env.SONAR_HOST_URL }}/api/project_badges/measure?project=${{ env.SONAR_PROJECT_KEY }}&metric=bugs&token=${{ env.SONARQUBE_BADGE_TOKEN }})](${{ env.SONAR_HOST_URL }}/dashboard?id=${{ env.SONAR_PROJECT_KEY }})
+
+            [![Technical Debt](${{ env.SONAR_HOST_URL }}/api/project_badges/measure?project=${{ env.SONAR_PROJECT_KEY }}&metric=sqale_index&token=${{ env.SONARQUBE_BADGE_TOKEN }})](${{ env.SONAR_HOST_URL }}/dashboard?id=${{ env.SONAR_PROJECT_KEY }})
+            [![Code Smells](${{ env.SONAR_HOST_URL }}/api/project_badges/measure?project=${{ env.SONAR_PROJECT_KEY }}&metric=code_smells&token=${{ env.SONARQUBE_BADGE_TOKEN }})](${{ env.SONAR_HOST_URL }}/dashboard?id=${{ env.SONAR_PROJECT_KEY }})
+            [![Coverage](${{ env.SONAR_HOST_URL }}/api/project_badges/measure?project=${{ env.SONAR_PROJECT_KEY }}&metric=coverage&token=${{ env.SONARQUBE_BADGE_TOKEN }})](${{ env.SONAR_HOST_URL }}/dashboard?id=${{ env.SONAR_PROJECT_KEY }})
+            [![Duplicated Lines (%)](${{ env.SONAR_HOST_URL }}/api/project_badges/measure?project=${{ env.SONAR_PROJECT_KEY }}&metric=duplicated_lines_density&token=${{ env.SONARQUBE_BADGE_TOKEN }})](${{ env.SONAR_HOST_URL }}/dashboard?id=${{ env.SONAR_PROJECT_KEY }})
+
+            Please check the latest quality analysis on the [main branch](${{ env.SONAR_HOST_URL }}/dashboard?id=${{ env.SONAR_PROJECT_KEY }}).
+
+      - name: Post CRITICAL/BLOCKER comment on PR
+        if: github.event_name == 'pull_request' && steps.detect_critical_blocker.outputs.issues_found == 'true'
+        uses: peter-evans/create-or-update-comment@71345be0265236311c031f5c7866368bd1eff043 #v4
+        with:
+          issue-number: ${{ github.event.pull_request.number }}
+          body: |
+            ⚠️ SonarQube detected **CRITICAL/BLOCKER** findings for `${{ env.SONAR_PROJECT_KEY }}`.
+            These findings block merging into main. Please resolve them before merging.
+            Total critical/blocker findings: ${{ steps.detect_critical_blocker.outputs.issues_total }}
+            View the SonarQube project: ${{ env.SONAR_HOST_URL }}/project/issues?id=${{ env.SONAR_PROJECT_KEY }}
+
+      - name: Post HOTSPOTS comment on PR
+        if: github.event_name == 'pull_request' && steps.detect_hotspots.outputs.hotspots_found == 'true'
+        uses: peter-evans/create-or-update-comment@71345be0265236311c031f5c7866368bd1eff043 #v4
+        with:
+          issue-number: ${{ github.event.pull_request.number }}
+          body: |
+            ⚠️ SonarQube detected **security hotspot(s) to review** for `${{ env.SONAR_PROJECT_KEY }}`.
+            These hotspots must be reviewed before merging.
+            Total hotspots to review: ${{ steps.detect_hotspots.outputs.hotspots_total }}
+            View the SonarQube project: ${{ env.SONAR_HOST_URL }}/security_hotspots?id=${{ env.SONAR_PROJECT_KEY }}
+
+      - name: Fail if blocking findings found
+        if: steps.detect_critical_blocker.outputs.issues_found == 'true' || steps.detect_hotspots.outputs.hotspots_found == 'true'
+        run: |
+          echo "Failing workflow because SonarQube detected blocking findings"
+          if [ "${{ steps.detect_critical_blocker.outputs.issues_found }}" = "true" ]; then
+            echo " - Critical/Blocker issues: ${{ steps.detect_critical_blocker.outputs.issues_total }}"
+          fi
+          if [ "${{ steps.detect_hotspots.outputs.hotspots_found }}" = "true" ]; then
+            echo " - Hotspots to review: ${{ steps.detect_hotspots.outputs.hotspots_total }}"
+          fi
+          exit 1

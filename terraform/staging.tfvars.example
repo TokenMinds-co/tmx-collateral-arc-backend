@@ -1,0 +1,28 @@
+# Example Terraform variables file for staging environment
+# Copy this file to staging.tfvars and update with your actual values
+# Usage: terraform plan -var-file="staging.tfvars"
+
+# Database Configuration
+db_name     = "generaldb"
+db_username = "xxadmin"
+db_password = "xxpassword"  # Use secure secrets management in production
+
+# Application Configuration
+fingerprint  = "xxfingerprint"
+project_name = "backend-app-template"
+
+# Network Configuration (ISO 27001 A.13.1 Compliance)
+# VPC and subnet ranges - adjust if conflicts with existing networks
+vpc_cidr                 = "10.0.0.0/16"
+availability_zones       = ["ap-southeast-1a", "ap-southeast-1b"]
+public_subnet_cidrs      = ["10.0.1.0/24", "10.0.2.0/24"]
+private_app_subnet_cidrs = ["10.0.11.0/24", "10.0.12.0/24"]
+private_data_subnet_cidrs = ["10.0.21.0/24", "10.0.22.0/24"]
+
+# Administrative Access Control
+# Add your office/VPN IP addresses for bastion/admin access
+# Example: ["203.0.113.0/24", "198.51.100.0/24"]
+allowed_admin_cidrs = []
+
+# Environment
+environment = "staging"

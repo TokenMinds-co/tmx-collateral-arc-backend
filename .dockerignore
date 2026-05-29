@@ -1,0 +1,27 @@
+# Node modules
+node_modules
+npm-debug.log
+
+# Terraform
+terraform/**/*.tfstate
+terraform/**/*.tfstate.*
+terraform/.terraform/
+terraform/**/.terraform/
+terraform/**/.terraform.lock.hcl
+
+# Logs
+*.log
+
+# Docker
+.dockerignore
+Dockerfile*
+
+# Misc
+.env
+*.env
+*.swp
+*.swo
+*.tmp
+*.bak
+*.DS_Store
+.env
