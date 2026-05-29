@@ -12,6 +12,9 @@ export class CreateARDto {
   @ApiProperty() @IsString() merchantId: string;
   @ApiProperty() @IsString() buyerName: string;
   @ApiPropertyOptional() @IsOptional() @IsString() buyerWallet?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() buyerContact?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() buyerJurisdiction?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() buyerRegNo?: string;
   @ApiProperty() @Type(() => Number) @IsNumber() invoiceAmount: number;
   @ApiProperty() @Type(() => Number) @IsNumber() financingAmount: number;
   @ApiPropertyOptional()

@@ -99,19 +99,24 @@ model Wallet {
 }
 
 model AccountsReceivable {
-  id              String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  arNumber        String   @unique @map("ar_number")
-  merchantId      String   @map("merchant_id") @db.Uuid
-  buyerName       String   @map("buyer_name")
-  buyerWallet     String?  @map("buyer_wallet")
-  invoiceAmount   Decimal  @map("invoice_amount") @db.Decimal(20, 2)
-  financingAmount Decimal  @map("financing_amount") @db.Decimal(20, 2)
-  currentStage    ArStage  @default(Submitted) @map("current_stage")
-  dueDate         DateTime @map("due_date") @db.Date
-  riskScore       Int      @default(70) @map("risk_score")
-  apr             Decimal  @default(9.5) @db.Decimal(5, 2)
-  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt       DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  id                      String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  arNumber                String    @unique @map("ar_number")
+  merchantId              String    @map("merchant_id") @db.Uuid
+  buyerName               String    @map("buyer_name")
+  buyerWallet             String?   @map("buyer_wallet")
+  buyerContact            String?   @map("buyer_contact")
+  buyerJurisdiction       String?   @map("buyer_jurisdiction")
+  buyerRegNo              String?   @map("buyer_reg_no")
+  buyerConfirmationToken  String?   @unique @map("buyer_confirmation_token")
+  buyerConfirmationSentAt DateTime? @map("buyer_confirmation_sent_at") @db.Timestamptz(6)
+  invoiceAmount           Decimal   @map("invoice_amount") @db.Decimal(20, 2)
+  financingAmount         Decimal   @map("financing_amount") @db.Decimal(20, 2)
+  currentStage            ArStage   @default(Submitted) @map("current_stage")
+  dueDate                 DateTime  @map("due_date") @db.Date
+  riskScore               Int       @default(70) @map("risk_score")
+  apr                     Decimal   @default(9.5) @db.Decimal(5, 2)
+  createdAt               DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt               DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   merchant              AppUser                @relation(fields: [merchantId], references: [id], onDelete: Cascade)
   escrows               Escrow[]

@@ -69,6 +69,14 @@ export class ARController {
     return this.arService.simulateBuyerVerified(arId);
   }
 
+  @Post(':arId/send-buyer-confirmation')
+  @ApiOperation({
+    summary: 'Send confirmation email to buyer with a one-time link',
+  })
+  sendBuyerConfirmation(@Param('arId') arId: string) {
+    return this.arService.sendBuyerConfirmation(arId);
+  }
+
   @Post(':arId/run-verification')
   @ApiOperation({ summary: 'Under Review → Verified' })
   runVerification(@Param('arId') arId: string) {

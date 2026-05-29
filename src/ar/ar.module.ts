@@ -7,5 +7,6 @@ import { PrismaModule } from '../prisma.module';
   imports: [PrismaModule],
   controllers: [ARController],
   providers: [ARService],
+  exports: [ARService],
 })
 export class ARModule {}

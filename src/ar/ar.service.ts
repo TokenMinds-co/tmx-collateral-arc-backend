@@ -1,4 +1,11 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
+import { randomBytes } from 'crypto';
+import { Resend } from 'resend';
 import { PrismaService } from '../prisma.service';
 import { ArStage, Prisma } from '@prisma/client';
 import {
@@ -43,6 +50,7 @@ const DEMO_FINANCIER_ID = '11111111-1111-1111-1111-111111111111';
 @Injectable()
 export class ARService {
   private readonly logger = new Logger(ARService.name);
+  private readonly resend = new Resend(process.env.RESEND_API_KEY);
 
   constructor(private readonly prisma: PrismaService) {}
 
@@ -90,6 +98,9 @@ export class ARService {
   ) {
     const to = this.toStageEnum(toStage);
     const from = this.toStageEnum(fromStage);
+    this.logger.log(
+      `[advanceStage] ${fromStage} → ${toStage} (arId=${arId}, actor=${actorRole})`,
+    );
     await this.prisma.$transaction([
       this.prisma.accountsReceivable.update({
         where: { id: arId },
@@ -105,6 +116,7 @@ export class ARService {
         },
       }),
     ]);
+    this.logger.log(`[advanceStage] Done — AR ${arId} is now "${toStage}"`);
   }
 
   private async getARById(id: string) {
@@ -184,6 +196,7 @@ export class ARService {
   // ─── Create AR ────────────────────────────────────────────────────────────
 
   async createAR(dto: CreateARDto) {
+    this.logger.log(`[createAR] Creating AR for merchant ${dto.merchantId}`);
     const arNumber = nextNumber('AR');
     const ar = await this.prisma.accountsReceivable.create({
       data: {
@@ -191,6 +204,9 @@ export class ARService {
         merchantId: dto.merchantId,
         buyerName: dto.buyerName,
         buyerWallet: dto.buyerWallet ?? null,
+        buyerContact: dto.buyerContact ?? null,
+        buyerJurisdiction: dto.buyerJurisdiction ?? null,
+        buyerRegNo: dto.buyerRegNo ?? null,
         invoiceAmount: dto.invoiceAmount,
         financingAmount: dto.financingAmount,
         apr: dto.apr ?? 9.5,
@@ -208,12 +224,14 @@ export class ARService {
         note: 'Receivable submitted by merchant',
       },
     });
+    this.logger.log(`[createAR] Created ${ar.arNumber} (id=${ar.id})`);
     return ar;
   }
 
   // ─── Stage transitions ────────────────────────────────────────────────────
 
   async startReview(arId: string) {
+    this.logger.log(`[startReview] arId=${arId}`);
     await this.advanceStage(
       arId,
       'Submitted',
@@ -227,6 +245,7 @@ export class ARService {
     currentStage: string,
     passed: boolean,
   ) {
+    this.logger.log(`[runBuyerVerification] arId=${arId} passed=${passed}`);
     const target = passed ? 'Review Pending' : 'Buyer Not Verified';
     const note = passed
       ? 'Buyer, invoice, shipment, documents verified via external sources.'
@@ -243,7 +262,135 @@ export class ARService {
     );
   }
 
+  async sendBuyerConfirmation(
+    arId: string,
+  ): Promise<{ sent: boolean; to: string }> {
+    const ar = await this.getARById(arId);
+    if (!ar.buyerContact) {
+      throw new BadRequestException(
+        'No buyer contact email on this receivable. Please add one before sending.',
+      );
+    }
+
+    const token = randomBytes(32).toString('hex');
+    const appUrl =
+      process.env.APP_URL ?? `http://localhost:${process.env.PORT ?? 8000}`;
+    const confirmUrl = `${appUrl}/api/public/buyer-confirm/${token}`;
+
+    await this.prisma.accountsReceivable.update({
+      where: { id: arId },
+      data: {
+        buyerConfirmationToken: token,
+        buyerConfirmationSentAt: new Date(),
+      },
+    });
+
+    const invoiceAmount = Number(ar.invoiceAmount).toLocaleString('en-US', {
+      style: 'currency',
+      currency: 'USD',
+    });
+    const dueDate = ar.dueDate.toISOString().slice(0, 10);
+
+    await this.resend.emails.send({
+      from: process.env.FROM_EMAIL ?? 'TMX Collateral <onboarding@resend.dev>',
+      to: ar.buyerContact,
+      subject: `Action required: Confirm invoice ${ar.arNumber}`,
+      html: `<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f4f4f5;margin:0;padding:32px 16px;color:#09090b}
+  .card{background:#fff;border-radius:12px;max-width:520px;margin:0 auto;padding:40px 36px;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+  .logo{font-size:18px;font-weight:700;color:#18181b;letter-spacing:-.5px;margin-bottom:32px}
+  h1{font-size:20px;font-weight:600;margin:0 0 8px}
+  p{font-size:14px;color:#52525b;line-height:1.6;margin:0 0 12px}
+  .table{width:100%;border-collapse:collapse;margin:20px 0;font-size:14px}
+  .table td{padding:8px 0;border-bottom:1px solid #f4f4f5;color:#3f3f46}
+  .table td:last-child{text-align:right;font-weight:500;color:#18181b}
+  .btn{display:inline-block;margin-top:24px;padding:12px 28px;background:#18181b;color:#fff;border-radius:8px;text-decoration:none;font-size:14px;font-weight:500}
+  .footer{font-size:12px;color:#a1a1aa;margin-top:28px;line-height:1.5}
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="logo">TMX Collateral</div>
+  <h1>Invoice Confirmation Request</h1>
+  <p>You have been asked to confirm the following invoice as part of a receivables financing process.</p>
+  <table class="table">
+    <tr><td>Invoice number</td><td>${ar.arNumber}</td></tr>
+    <tr><td>Buyer</td><td>${ar.buyerName}</td></tr>
+    <tr><td>Invoice amount</td><td>${invoiceAmount}</td></tr>
+    <tr><td>Due date</td><td>${dueDate}</td></tr>
+  </table>
+  <p>Please review the invoice details and confirm or dispute below.</p>
+  <a href="${confirmUrl}" class="btn">Review &amp; Confirm Invoice</a>
+  <p class="footer">This link is valid for 7 days. If you did not expect this email or have questions, please contact your account manager.<br>TMX Collateral · https://tmx.collateral</p>
+</div>
+</body>
+</html>`,
+    });
+
+    this.logger.log(
+      `Buyer confirmation email sent to ${ar.buyerContact} for AR ${ar.arNumber}`,
+    );
+    return { sent: true, to: ar.buyerContact };
+  }
+
+  async processBuyerConfirmToken(
+    token: string,
+    action: 'confirm' | 'dispute',
+  ): Promise<{ ok: boolean; arNumber: string; buyerName: string }> {
+    this.logger.log(
+      `[processBuyerConfirmToken] action=${action} token=${token.slice(0, 8)}…`,
+    );
+    const ar = await this.prisma.accountsReceivable.findUnique({
+      where: { buyerConfirmationToken: token },
+    });
+    if (!ar) {
+      this.logger.warn(
+        `[processBuyerConfirmToken] Token not found or already used: ${token.slice(0, 8)}…`,
+      );
+      throw new NotFoundException(
+        'Confirmation link is invalid or has already been used.',
+      );
+    }
+    this.logger.log(
+      `[processBuyerConfirmToken] Found AR ${ar.arNumber} at stage "${ar.currentStage}"`,
+    );
+
+    // Clear the token so it cannot be reused
+    await this.prisma.accountsReceivable.update({
+      where: { id: ar.id },
+      data: { buyerConfirmationToken: null },
+    });
+
+    const currentStage = ar.currentStage.toString().replace(/_/g, ' ');
+    if (action === 'confirm') {
+      await this.advanceStage(
+        ar.id,
+        currentStage,
+        'Buyer Confirmed',
+        'Buyer confirmed invoice via email link',
+        'buyer',
+      );
+    } else {
+      await this.advanceStage(
+        ar.id,
+        currentStage,
+        'Buyer Not Verified',
+        'Buyer disputed invoice via email link',
+        'buyer',
+      );
+    }
+
+    this.logger.log(
+      `[processBuyerConfirmToken] Success — AR ${ar.arNumber} action=${action}`,
+    );
+    return { ok: true, arNumber: ar.arNumber, buyerName: ar.buyerName };
+  }
+
   async runVerification(arId: string) {
+    this.logger.log(`[runVerification] arId=${arId}`);
     await this.advanceStage(
       arId,
       'Under Review',
@@ -253,6 +400,9 @@ export class ARService {
   }
 
   async recordBuyerConfirmation(arId: string, dto: RecordBuyerConfirmationDto) {
+    this.logger.log(
+      `[recordBuyerConfirmation] arId=${arId} dispute=${dto.dispute}`,
+    );
     await this.prisma.buyerConfirmation.create({
       data: {
         arId,
@@ -276,6 +426,9 @@ export class ARService {
   }
 
   async recordAssignment(arId: string, dto: RecordAssignmentDto) {
+    this.logger.log(
+      `[recordAssignment] arId=${arId} type=${dto.assignmentType}`,
+    );
     await this.prisma.receivableAssignment.create({
       data: {
         arId,
@@ -298,6 +451,7 @@ export class ARService {
   }
 
   async approveAR(arId: string, fromStage?: string) {
+    this.logger.log(`[approveAR] arId=${arId}`);
     await this.advanceStage(
       arId,
       fromStage ?? 'Under Review',
@@ -307,6 +461,7 @@ export class ARService {
   }
 
   async rejectAR(arId: string, currentStage: string, reason?: string) {
+    this.logger.log(`[rejectAR] arId=${arId} reason=${reason}`);
     await this.advanceStage(
       arId,
       currentStage,
@@ -316,6 +471,7 @@ export class ARService {
   }
 
   async requestDetails(arId: string, currentStage: string, note?: string) {
+    this.logger.log(`[requestDetails] arId=${arId}`);
     await this.advanceStage(
       arId,
       currentStage,
