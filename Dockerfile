@@ -12,7 +12,7 @@ COPY package.json pnpm-lock.yaml ./
 
 # Install all dependencies with optimizations
 RUN pnpm config set store-dir /tmp/.pnpm-store && \
-    pnpm install --frozen-lockfile --prefer-offline
+    pnpm install --frozen-lockfile --prefer-offline --ignore-scripts
 
 # Copy source code
 COPY . .
