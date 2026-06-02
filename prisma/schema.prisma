@@ -1,9 +1,6 @@
 // This is your Prisma schema file,
 // learn more about it in the docs: https://pris.ly/d/prisma-schema
 
-// Looking for ways to speed up your queries, or scale easily with your serverless or edge functions?
-// Try Prisma Accelerate: https://pris.ly/cli/accelerate-init
-
 generator client {
   provider     = "prisma-client-js"
   moduleFormat = "cjs"
@@ -12,6 +9,8 @@ generator client {
 datasource db {
   provider = "postgresql"
 }
+
+// ─── Internal NestJS user model (JWT auth) ───────────────────────────────────
 
 enum Role {
   USER
@@ -25,4 +24,261 @@ model User {
   createdAt DateTime  @default(now())
   updatedAt DateTime  @updatedAt
   deletedAt DateTime?
+}
+
+// ─── AR Platform Enums ───────────────────────────────────────────────────────
+
+enum ArStage {
+  Submitted                    @map("Submitted")
+  Buyer_Not_Verified           @map("Buyer Not Verified")
+  Review_Pending               @map("Review Pending")
+  Under_Review                 @map("Under Review")
+  Details_Requested            @map("Details Requested")
+  Rejected                     @map("Rejected")
+  Verified                     @map("Verified")
+  Buyer_Confirmed              @map("Buyer Confirmed")
+  Receivable_Assigned          @map("Receivable Assigned")
+  Approved                     @map("Approved")
+  Payment_Route_Ready          @map("Payment Route Ready")
+  Notice_Sent                  @map("Notice Sent")
+  Buyer_Acknowledged           @map("Buyer Acknowledged")
+  Buyer_Dispute                @map("Buyer Dispute")
+  Settlement_Setup             @map("Settlement Setup")
+  Financing_Sent               @map("Financing Sent")
+  Awaiting_Repayment           @map("Awaiting Repayment")
+  Payment_Overdue              @map("Payment Overdue")
+  Settlement_Completed         @map("Settlement Completed")
+  Settlement_Failed            @map("Settlement Failed")
+  Closed                       @map("Closed")
+  Escrow_Created               @map("Escrow Created")
+  Escrow_Shared_With_Buyer     @map("Escrow Shared With Buyer")
+  Buyer_Funded_Escrow          @map("Buyer Funded Escrow")
+  Financing_Sent_To_Merchant   @map("Financing Sent To Merchant")
+  Awaiting_Shipment_Completion @map("Awaiting Shipment Completion")
+  Escrow_Released              @map("Escrow Released")
+
+  @@map("ar_stage")
+}
+
+enum SettlementMethod {
+  payment_routing
+  escrow
+
+  @@map("settlement_method")
+}
+
+// ─── AR Platform Models ──────────────────────────────────────────────────────
+
+model AppUser {
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  role          String
+  companyName   String   @map("company_name")
+  email         String   @unique
+  walletAddress String?  @map("wallet_address")
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  accountsReceivable AccountsReceivable[]
+  wallets            Wallet[]
+  financingPositions FinancingPosition[]
+
+  @@map("app_users")
+}
+
+model Wallet {
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId        String   @map("user_id") @db.Uuid
+  walletAddress String   @map("wallet_address")
+  stablecoin    String   @default("USDC")
+  network       String   @default("Polygon")
+  balance       Decimal  @default(0) @db.Decimal(20, 2)
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user AppUser @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("wallets")
+}
+
+model AccountsReceivable {
+  id                      String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  arNumber                String    @unique @map("ar_number")
+  merchantId              String    @map("merchant_id") @db.Uuid
+  buyerName               String    @map("buyer_name")
+  buyerWallet             String?   @map("buyer_wallet")
+  buyerContact            String?   @map("buyer_contact")
+  buyerJurisdiction       String?   @map("buyer_jurisdiction")
+  buyerRegNo              String?   @map("buyer_reg_no")
+  buyerConfirmationToken  String?   @unique @map("buyer_confirmation_token")
+  buyerConfirmationSentAt DateTime? @map("buyer_confirmation_sent_at") @db.Timestamptz(6)
+  invoiceAmount           Decimal   @map("invoice_amount") @db.Decimal(20, 2)
+  financingAmount         Decimal   @map("financing_amount") @db.Decimal(20, 2)
+  currentStage            ArStage   @default(Submitted) @map("current_stage")
+  dueDate                 DateTime  @map("due_date") @db.Date
+  riskScore               Int       @default(70) @map("risk_score")
+  apr                     Decimal   @default(9.5) @db.Decimal(5, 2)
+  createdAt               DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt               DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  merchant              AppUser                @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  escrows               Escrow[]
+  transactions          Transaction[]
+  financingPositions    FinancingPosition[]
+  stageEvents           StageEvent[]
+  settlementConfigs     SettlementConfig[]
+  buyerConfirmations    BuyerConfirmation[]
+  receivableAssignments ReceivableAssignment[]
+  buyerKyc              BuyerKyc?
+
+  @@map("accounts_receivable")
+}
+
+model Escrow {
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  escrowNumber      String    @unique @map("escrow_number")
+  arId              String    @map("ar_id") @db.Uuid
+  walletAddress     String    @map("wallet_address")
+  stablecoin        String    @default("USDC")
+  network           String    @default("Polygon")
+  escrowStatus      String    @default("Created") @map("escrow_status")
+  buyerFundedAmount Decimal   @default(0) @map("buyer_funded_amount") @db.Decimal(20, 2)
+  financedAmount    Decimal   @default(0) @map("financed_amount") @db.Decimal(20, 2)
+  maturityDate      DateTime? @map("maturity_date") @db.Date
+  sharedWithBuyerAt DateTime? @map("shared_with_buyer_at") @db.Timestamptz(6)
+  buyerFundedAt     DateTime? @map("buyer_funded_at") @db.Timestamptz(6)
+  releasedAt        DateTime? @map("released_at") @db.Timestamptz(6)
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  ar           AccountsReceivable @relation(fields: [arId], references: [id], onDelete: Cascade)
+  transactions Transaction[]
+
+  @@map("escrows")
+}
+
+model FinancingPosition {
+  id              String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  positionNumber  String    @unique @map("position_number")
+  arId            String    @map("ar_id") @db.Uuid
+  financierId     String    @map("financier_id") @db.Uuid
+  principalAmount Decimal   @map("principal_amount") @db.Decimal(20, 2)
+  apr             Decimal   @db.Decimal(5, 2)
+  financingStatus String    @default("Active") @map("financing_status")
+  sentAt          DateTime  @default(now()) @map("sent_at") @db.Timestamptz(6)
+  closedAt        DateTime? @map("closed_at") @db.Timestamptz(6)
+
+  ar        AccountsReceivable @relation(fields: [arId], references: [id], onDelete: Cascade)
+  financier AppUser            @relation(fields: [financierId], references: [id])
+
+  @@map("financing_positions")
+}
+
+model Transaction {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  txNumber    String   @unique @map("tx_number")
+  txHash      String   @map("tx_hash")
+  arId        String?  @map("ar_id") @db.Uuid
+  escrowId    String?  @map("escrow_id") @db.Uuid
+  txType      String   @map("tx_type")
+  amount      Decimal  @db.Decimal(20, 2)
+  status      String   @default("Confirmed")
+  blockNumber String?  @map("block_number")
+  network     String?
+  fromAddress String?  @map("from_address")
+  toAddress   String?  @map("to_address")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  ar     AccountsReceivable? @relation(fields: [arId], references: [id], onDelete: SetNull)
+  escrow Escrow?             @relation(fields: [escrowId], references: [id], onDelete: SetNull)
+
+  @@map("transactions")
+}
+
+model StageEvent {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  arId      String   @map("ar_id") @db.Uuid
+  fromStage ArStage? @map("from_stage")
+  toStage   ArStage  @map("to_stage")
+  actorRole String?  @map("actor_role")
+  note      String?
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  ar AccountsReceivable @relation(fields: [arId], references: [id], onDelete: Cascade)
+
+  @@map("stage_events")
+}
+
+model BuyerConfirmation {
+  id                    String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  arId                  String    @map("ar_id") @db.Uuid
+  buyerName             String    @map("buyer_name")
+  confirmationStatus    String    @default("Pending") @map("confirmation_status")
+  confirmedAmount       Decimal?  @map("confirmed_amount") @db.Decimal(20, 2)
+  confirmedDueDate      DateTime? @map("confirmed_due_date") @db.Date
+  disputeStatus         String    @default("None") @map("dispute_status")
+  repaymentAcknowledged Boolean   @default(false) @map("repayment_acknowledged")
+  confirmedAt           DateTime? @map("confirmed_at") @db.Timestamptz(6)
+  createdAt             DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  ar AccountsReceivable @relation(fields: [arId], references: [id], onDelete: Cascade)
+
+  @@map("buyer_confirmations")
+}
+
+model ReceivableAssignment {
+  id                    String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  arId                  String    @map("ar_id") @db.Uuid
+  assignmentType        String    @default("Assignment") @map("assignment_type")
+  assignmentStatus      String    @default("Pending") @map("assignment_status")
+  noticeSent            Boolean   @default(false) @map("notice_sent")
+  buyerAcknowledged     Boolean   @default(false) @map("buyer_acknowledged")
+  repaymentRightsStatus String    @default("Pending") @map("repayment_rights_status")
+  assignedAt            DateTime? @map("assigned_at") @db.Timestamptz(6)
+  createdAt             DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  ar AccountsReceivable @relation(fields: [arId], references: [id], onDelete: Cascade)
+
+  @@map("receivable_assignments")
+}
+
+model SettlementConfig {
+  id                      String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  arId                    String           @map("ar_id") @db.Uuid
+  settlementMethod        SettlementMethod @map("settlement_method")
+  settlementWallet        String?          @map("settlement_wallet")
+  repaymentAccount        String?          @map("repayment_account")
+  buyerPaymentInstruction String?          @map("buyer_payment_instruction")
+  assignmentStatus        String           @default("Pending") @map("assignment_status")
+  repaymentStatus         String           @default("Pending") @map("repayment_status")
+  settlementStatus        String           @default("Setup") @map("settlement_status")
+  dueDate                 DateTime?        @map("due_date") @db.Date
+  routingRules            String?          @map("routing_rules")
+  noticeSentAt            DateTime?        @map("notice_sent_at") @db.Timestamptz(6)
+  buyerAcknowledgedAt     DateTime?        @map("buyer_acknowledged_at") @db.Timestamptz(6)
+  buyerDisputeReason      String?          @map("buyer_dispute_reason")
+  noticeOfAssignment      String?          @map("notice_of_assignment")
+  buyerEmail              String?          @map("buyer_email")
+  paymentToken            String?          @unique @map("payment_token")
+  paymentEmailSentAt      DateTime?        @map("payment_email_sent_at") @db.Timestamptz(6)
+  createdAt               DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt               DateTime         @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  ar AccountsReceivable @relation(fields: [arId], references: [id], onDelete: Cascade)
+
+  @@map("settlement_config")
+}
+
+model BuyerKyc {
+  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  arId           String    @unique @map("ar_id") @db.Uuid
+  fullName       String    @map("full_name")
+  dateOfBirth    String    @map("date_of_birth")
+  documentType   String    @map("document_type")
+  documentNumber String    @map("document_number")
+  nationality    String
+  kycStatus      String    @default("Pending") @map("kyc_status")
+  verifiedAt     DateTime? @map("verified_at") @db.Timestamptz(6)
+  failureReason  String?   @map("failure_reason")
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  ar AccountsReceivable @relation(fields: [arId], references: [id], onDelete: Cascade)
+
+  @@map("buyer_kyc")
 }
