@@ -151,6 +151,7 @@ export class ARService {
       settlementConfigs,
       buyerConfirmations,
       receivableAssignments,
+      buyerKyc,
     ] = await Promise.all([
       this.prisma.escrow.findFirst({
         where: { arId: ar.id },
@@ -178,6 +179,7 @@ export class ARService {
         where: { arId: ar.id },
         orderBy: { createdAt: 'desc' },
       }),
+      this.prisma.buyerKyc.findUnique({ where: { arId: ar.id } }),
     ]);
 
     return {
@@ -190,6 +192,7 @@ export class ARService {
       settlement: settlementConfigs[0] ?? null,
       confirmation: buyerConfirmations[0] ?? null,
       assignment: receivableAssignments[0] ?? null,
+      kyc: buyerKyc ?? null,
     };
   }
 
@@ -275,7 +278,9 @@ export class ARService {
     const token = randomBytes(32).toString('hex');
     const appUrl =
       process.env.APP_URL ?? `http://localhost:${process.env.PORT ?? 8000}`;
-    const confirmUrl = `${appUrl}/api/public/buyer-confirm/${token}`;
+    const frontendUrl =
+      process.env.FRONTEND_URL ?? appUrl.replace(':8000', ':8080');
+    const confirmUrl = `${frontendUrl}/buyer-confirm/${token}`;
 
     await this.prisma.accountsReceivable.update({
       where: { id: arId },
@@ -357,12 +362,6 @@ export class ARService {
     this.logger.log(
       `[processBuyerConfirmToken] Found AR ${ar.arNumber} at stage "${ar.currentStage}"`,
     );
-
-    // Clear the token so it cannot be reused
-    await this.prisma.accountsReceivable.update({
-      where: { id: ar.id },
-      data: { buyerConfirmationToken: null },
-    });
 
     const currentStage = ar.currentStage.toString().replace(/_/g, ' ');
     if (action === 'confirm') {

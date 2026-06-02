@@ -126,6 +126,7 @@ model AccountsReceivable {
   settlementConfigs     SettlementConfig[]
   buyerConfirmations    BuyerConfirmation[]
   receivableAssignments ReceivableAssignment[]
+  buyerKyc              BuyerKyc?
 
   @@map("accounts_receivable")
 }
@@ -262,4 +263,22 @@ model SettlementConfig {
   ar AccountsReceivable @relation(fields: [arId], references: [id], onDelete: Cascade)
 
   @@map("settlement_config")
+}
+
+model BuyerKyc {
+  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  arId           String    @unique @map("ar_id") @db.Uuid
+  fullName       String    @map("full_name")
+  dateOfBirth    String    @map("date_of_birth")
+  documentType   String    @map("document_type")
+  documentNumber String    @map("document_number")
+  nationality    String
+  kycStatus      String    @default("Pending") @map("kyc_status")
+  verifiedAt     DateTime? @map("verified_at") @db.Timestamptz(6)
+  failureReason  String?   @map("failure_reason")
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  ar AccountsReceivable @relation(fields: [arId], references: [id], onDelete: Cascade)
+
+  @@map("buyer_kyc")
 }

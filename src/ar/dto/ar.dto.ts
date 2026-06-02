@@ -130,3 +130,15 @@ export class DistributeSettlementDto {
   @ApiProperty() @IsString() merchantId: string;
   @ApiProperty() @IsString() settlementWallet: string;
 }
+
+export class ConfirmWithKycDto {
+  @ApiProperty({ enum: ['confirm', 'dispute'] }) @IsString() action:
+    | 'confirm'
+    | 'dispute';
+  @ApiPropertyOptional() @IsOptional() @IsString() disputeReason?: string;
+  @ApiProperty() @IsString() fullName: string;
+  @ApiProperty() @IsString() dateOfBirth: string;
+  @ApiProperty() @IsString() documentType: string;
+  @ApiProperty() @IsString() documentNumber: string;
+  @ApiProperty() @IsString() nationality: string;
+}

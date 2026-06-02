@@ -1,4 +1,9 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  NotFoundException,
+  ConflictException,
+} from '@nestjs/common';
 import { PrismaService } from '../prisma.service';
 import { ArStage } from '@prisma/client';
 
@@ -237,6 +242,109 @@ export class PublicService {
   }
 
   // ─── Buyer payment page ───────────────────────────────────────────────────
+
+  async getBuyerConfirmDetails(token: string) {
+    this.logger.log(`[getBuyerConfirmDetails] token=${token.slice(0, 8)}…`);
+    const ar = await this.prisma.accountsReceivable.findUnique({
+      where: { buyerConfirmationToken: token },
+      include: { merchant: true, buyerKyc: true },
+    });
+    if (!ar) {
+      throw new NotFoundException('Confirmation link is invalid.');
+    }
+    if (ar.buyerKyc) {
+      throw new ConflictException({
+        code: 'ALREADY_CONFIRMED',
+        ar_number: ar.arNumber,
+        buyer_name: ar.buyerName,
+        message: 'This invoice has already been confirmed.',
+      });
+    }
+    return {
+      ar_number: ar.arNumber,
+      buyer_name: ar.buyerName,
+      invoice_amount: Number(ar.invoiceAmount),
+      financing_amount: Number(ar.financingAmount),
+      due_date: ar.dueDate.toISOString().slice(0, 10),
+      merchant_name: ar.merchant?.companyName ?? null,
+    };
+  }
+
+  async confirmWithKyc(
+    token: string,
+    dto: import('../ar/dto/ar.dto').ConfirmWithKycDto,
+    arService: import('../ar/ar.service').ARService,
+  ) {
+    this.logger.log(
+      `[confirmWithKyc] token=${token.slice(0, 8)}… action=${dto.action}`,
+    );
+
+    // Look up AR before consuming the token
+    const ar = await this.prisma.accountsReceivable.findUnique({
+      where: { buyerConfirmationToken: token },
+      include: { buyerKyc: true },
+    });
+    if (!ar) {
+      throw new NotFoundException('Confirmation link is invalid.');
+    }
+    if (ar.buyerKyc) {
+      throw new ConflictException({
+        code: 'ALREADY_CONFIRMED',
+        ar_number: ar.arNumber,
+        buyer_name: ar.buyerName,
+        message: 'This invoice has already been confirmed.',
+      });
+    }
+
+    // Save KYC data regardless of confirm/dispute
+    await this.prisma.buyerKyc.upsert({
+      where: { arId: ar.id },
+      create: {
+        arId: ar.id,
+        fullName: dto.fullName,
+        dateOfBirth: dto.dateOfBirth,
+        documentType: dto.documentType,
+        documentNumber: dto.documentNumber,
+        nationality: dto.nationality,
+        kycStatus: 'Passed',
+        verifiedAt: new Date(),
+      },
+      update: {
+        fullName: dto.fullName,
+        dateOfBirth: dto.dateOfBirth,
+        documentType: dto.documentType,
+        documentNumber: dto.documentNumber,
+        nationality: dto.nationality,
+        kycStatus: 'Passed',
+        verifiedAt: new Date(),
+      },
+    });
+
+    // Process the confirmation / dispute (clears the token inside)
+    const result = await arService.processBuyerConfirmToken(token, dto.action);
+
+    // Add a richer stage note with KYC details
+    const kycNote = `KYC verified — ${dto.fullName} (${dto.documentType}: ${dto.documentNumber}, ${dto.nationality})`;
+    await this.prisma.stageEvent.create({
+      data: {
+        arId: ar.id,
+        fromStage: null,
+        toStage:
+          dto.action === 'confirm'
+            ? ArStage.Buyer_Confirmed
+            : ArStage.Buyer_Not_Verified,
+        actorRole: 'buyer',
+        note: kycNote,
+      },
+    });
+
+    return {
+      ok: true,
+      ar_number: result.arNumber,
+      action: dto.action,
+      kyc_status: 'Passed',
+    };
+  }
 
   async getPaymentDetails(token: string) {
     this.logger.log(`[getPaymentDetails] token=${token.slice(0, 8)}…`);

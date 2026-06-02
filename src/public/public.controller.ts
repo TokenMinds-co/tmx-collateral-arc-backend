@@ -19,6 +19,7 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Response } from 'express';
 import { PublicService } from './public.service';
 import { ARService } from '../ar/ar.service';
+import { ConfirmWithKycDto } from '../ar/dto/ar.dto';
 
 class EscrowFundedDto {
   @ApiProperty() @IsString() escrow_number: string;
@@ -89,6 +90,24 @@ export class PublicController {
       this.arService,
     );
     res.type('html').send(html);
+  }
+
+  @Get('buyer-confirm/:token/details')
+  @ApiOperation({
+    summary: 'Get buyer confirmation details as JSON (for frontend flow)',
+  })
+  async getBuyerConfirmDetails(@Param('token') token: string) {
+    return this.svc.getBuyerConfirmDetails(token);
+  }
+
+  @Post('buyer-confirm/:token/confirm-with-kyc')
+  @HttpCode(200)
+  @ApiOperation({ summary: 'Submit buyer confirmation with KYC data' })
+  async confirmWithKyc(
+    @Param('token') token: string,
+    @Body() dto: ConfirmWithKycDto,
+  ) {
+    return this.svc.confirmWithKyc(token, dto, this.arService);
   }
 
   // ─── Buyer payment page ───────────────────────────────────────────────────
