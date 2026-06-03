@@ -657,10 +657,10 @@ export class ARService {
       const frontendUrl =
         process.env.FRONTEND_URL ?? appUrl.replace(':8000', ':8080');
       const paymentLink = `${frontendUrl}/pay/${settlement.paymentToken}`;
-      const amountFormatted = Number(ar.financingAmount).toLocaleString(
-        'en-US',
-        { style: 'currency', currency: 'USD' },
-      );
+      const amountFormatted = Number(ar.invoiceAmount).toLocaleString('en-US', {
+        style: 'currency',
+        currency: 'USD',
+      });
       const dueDate =
         settlement.dueDate?.toISOString().slice(0, 10) ??
         ar.dueDate.toISOString().slice(0, 10);
@@ -892,7 +892,7 @@ export class ARService {
       process.env.FRONTEND_URL ?? appUrl.replace(':8000', ':8080');
     const paymentLink = `${frontendUrl}/pay/${settlement.paymentToken}`;
 
-    const amountFormatted = Number(ar.financingAmount).toLocaleString('en-US', {
+    const amountFormatted = Number(ar.invoiceAmount).toLocaleString('en-US', {
       style: 'currency',
       currency: 'USD',
     });

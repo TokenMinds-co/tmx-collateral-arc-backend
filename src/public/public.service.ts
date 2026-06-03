@@ -373,13 +373,13 @@ export class PublicService {
       (sum, tx) => sum + Number(tx.amount),
       0,
     );
-    const remaining = Math.max(0, Number(ar.financingAmount) - totalPaid);
+    const remaining = Math.max(0, Number(ar.invoiceAmount) - totalPaid);
 
     return {
       ar_number: ar.arNumber,
       buyer_name: ar.buyerName,
       invoice_amount: Number(ar.invoiceAmount),
-      financing_amount: Number(ar.financingAmount),
+      financing_amount: Number(ar.invoiceAmount),
       due_date: ar.dueDate.toISOString().slice(0, 10),
       merchant_wallet: settlement.settlementWallet,
       total_paid: totalPaid,
@@ -451,8 +451,8 @@ export class PublicService {
       (sum, tx) => sum + Number(tx.amount),
       0,
     );
-    const remaining = Math.max(0, Number(ar.financingAmount) - totalPaid);
-    const paidInFull = totalPaid >= Number(ar.financingAmount);
+    const remaining = Math.max(0, Number(ar.invoiceAmount) - totalPaid);
+    const paidInFull = totalPaid >= Number(ar.invoiceAmount);
 
     // Auto-advance to Settlement Completed when buyer has repaid in full
     if (paidInFull) {
