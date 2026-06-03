@@ -518,13 +518,6 @@ export class ARService {
     }
 
     const paymentToken = randomBytes(32).toString('hex');
-    const appUrl =
-      process.env.APP_URL ?? `http://localhost:${process.env.PORT ?? 8000}`;
-    // Use the frontend origin for the payment page (strip port 8000 → assume
-    // frontend is on 3000 in dev; fall back to same origin if not configured)
-    const frontendUrl =
-      process.env.FRONTEND_URL ?? appUrl.replace(':8000', ':8080');
-    const paymentLink = `${frontendUrl}/pay/${paymentToken}`;
 
     await this.prisma.settlementConfig.create({
       data: {
@@ -565,32 +558,7 @@ export class ARService {
       'Payment route created automatically',
     );
 
-    // Send payment link email to buyer if email was provided
-    if (dto.buyerEmail) {
-      const amountFormatted = Number(dto.financingAmount).toLocaleString(
-        'en-US',
-        { style: 'currency', currency: 'USD' },
-      );
-      try {
-        await this.sendPaymentInstructionsEmail({
-          email: dto.buyerEmail,
-          arNumber: dto.arNumber,
-          amountFormatted,
-          dueDate: dto.dueDate,
-          paymentLink,
-          logContext: 'approveAndCreateRoute',
-        });
-      } catch (emailErr: unknown) {
-        const msg =
-          emailErr instanceof Error ? emailErr.message : String(emailErr);
-        const stack = emailErr instanceof Error ? emailErr.stack : undefined;
-        this.logger.error(
-          `[approveAndCreateRoute] Failed to send payment email: ${msg}`,
-          stack,
-        );
-        // Non-fatal — the settlement config and token are already created
-      }
-    }
+    // Email is NOT sent here — admin triggers it via Send Buyer Confirmation step.
 
     return { settlementWallet, escrowId };
   }
@@ -689,10 +657,10 @@ export class ARService {
       const frontendUrl =
         process.env.FRONTEND_URL ?? appUrl.replace(':8000', ':8080');
       const paymentLink = `${frontendUrl}/pay/${settlement.paymentToken}`;
-      const amountFormatted = Number(ar.financingAmount).toLocaleString(
-        'en-US',
-        { style: 'currency', currency: 'USD' },
-      );
+      const amountFormatted = Number(ar.invoiceAmount).toLocaleString('en-US', {
+        style: 'currency',
+        currency: 'USD',
+      });
       const dueDate =
         settlement.dueDate?.toISOString().slice(0, 10) ??
         ar.dueDate.toISOString().slice(0, 10);
@@ -924,7 +892,7 @@ export class ARService {
       process.env.FRONTEND_URL ?? appUrl.replace(':8000', ':8080');
     const paymentLink = `${frontendUrl}/pay/${settlement.paymentToken}`;
 
-    const amountFormatted = Number(ar.financingAmount).toLocaleString('en-US', {
+    const amountFormatted = Number(ar.invoiceAmount).toLocaleString('en-US', {
       style: 'currency',
       currency: 'USD',
     });
@@ -1072,7 +1040,10 @@ export class ARService {
         blockNumber: fakeBlockNumber(),
         network: 'Polygon',
         fromAddress: dto.settlementWallet,
-        toAddress: merchantWallet?.walletAddress ?? '0xMerchant',
+        toAddress:
+          dto.merchantPayoutAddress ||
+          merchantWallet?.walletAddress ||
+          '0xMerchant',
       });
     }
     if (dto.fee > 0) {
