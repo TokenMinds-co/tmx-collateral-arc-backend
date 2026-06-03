@@ -65,7 +65,7 @@ export class WalletsService {
         amount,
         status: 'Confirmed',
         blockNumber: fakeBlockNumber(),
-        network: network ?? wallet?.network ?? 'Polygon',
+        network: network ?? wallet?.network ?? 'Arc Testnet',
         fromAddress: wallet?.walletAddress ?? fakeWalletAddress(),
         toAddress: toAddress ?? fakeWalletAddress(),
       },

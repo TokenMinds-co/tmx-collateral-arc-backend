@@ -141,7 +141,7 @@ export class EscrowsService {
         amount,
         status: 'Confirmed',
         blockNumber: fakeBlockNumber(),
-        network: 'Polygon',
+        network: 'Arc Testnet',
         fromAddress: '0xBuyer',
         toAddress: escrowWallet,
       },
