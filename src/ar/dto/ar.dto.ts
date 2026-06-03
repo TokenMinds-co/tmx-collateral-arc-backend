@@ -129,6 +129,10 @@ export class DistributeSettlementDto {
   @ApiProperty() @Type(() => Number) @IsNumber() fee: number;
   @ApiProperty() @IsString() merchantId: string;
   @ApiProperty() @IsString() settlementWallet: string;
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  merchantPayoutAddress?: string;
 }
 
 export class ConfirmWithKycDto {
