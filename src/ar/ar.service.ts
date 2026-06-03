@@ -296,39 +296,77 @@ export class ARService {
     });
     const dueDate = ar.dueDate.toISOString().slice(0, 10);
 
+    // Mock shipment / goods details for email context
+    const mockGoods = 'Electronic Components (PCB Assemblies)';
+    const mockShipmentRef = `SHP-${ar.arNumber.replace('AR-', '')}`;
+    const mockOrigin = 'Singapore';
+    const mockDestination = 'Frankfurt, Germany';
+    const mockIncoterms = 'CIF Frankfurt';
+    const mockPaymentTerms = 'Net 30';
+
     await this.resend.emails.send({
       from: process.env.FROM_EMAIL ?? 'TMX Collateral <onboarding@resend.dev>',
       to: ar.buyerContact,
-      subject: `Action required: Confirm invoice ${ar.arNumber}`,
+      subject: `Action required: Verify invoice ${ar.arNumber}`,
       html: `<!DOCTYPE html>
 <html lang="en">
 <head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
   body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f4f4f5;margin:0;padding:32px 16px;color:#09090b}
-  .card{background:#fff;border-radius:12px;max-width:520px;margin:0 auto;padding:40px 36px;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+  .card{background:#fff;border-radius:12px;max-width:560px;margin:0 auto;padding:40px 36px;box-shadow:0 1px 3px rgba(0,0,0,.08)}
   .logo{font-size:18px;font-weight:700;color:#18181b;letter-spacing:-.5px;margin-bottom:32px}
   h1{font-size:20px;font-weight:600;margin:0 0 8px}
   p{font-size:14px;color:#52525b;line-height:1.6;margin:0 0 12px}
-  .table{width:100%;border-collapse:collapse;margin:20px 0;font-size:14px}
+  .section-label{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:#a1a1aa;font-weight:600;margin:24px 0 8px}
+  .table{width:100%;border-collapse:collapse;font-size:14px}
   .table td{padding:8px 0;border-bottom:1px solid #f4f4f5;color:#3f3f46}
   .table td:last-child{text-align:right;font-weight:500;color:#18181b}
-  .btn{display:inline-block;margin-top:24px;padding:12px 28px;background:#18181b;color:#fff;border-radius:8px;text-decoration:none;font-size:14px;font-weight:500}
+  .highlight-box{background:#f9fafb;border:1px solid #e4e4e7;border-radius:8px;padding:16px 20px;margin:16px 0;text-align:center}
+  .amount{font-size:28px;font-weight:700;color:#18181b}
+  .amount-label{font-size:12px;color:#71717a;margin-bottom:4px}
+  .btn{display:block;width:100%;text-align:center;margin-top:24px;padding:14px 20px;background:#18181b;color:#fff;border-radius:8px;text-decoration:none;font-size:15px;font-weight:600}
   .footer{font-size:12px;color:#a1a1aa;margin-top:28px;line-height:1.5}
 </style>
 </head>
 <body>
 <div class="card">
   <div class="logo">TMX Collateral</div>
-  <h1>Invoice Confirmation Request</h1>
-  <p>You have been asked to confirm the following invoice as part of a receivables financing process.</p>
+  <h1>Invoice Verification Request</h1>
+  <p>You have been asked to verify the following invoice as part of a receivables financing process. Please review all details carefully before confirming.</p>
+
+  <div class="highlight-box">
+    <div class="amount-label">Invoice Amount Due</div>
+    <div class="amount">${invoiceAmount}</div>
+    <div style="font-size:13px;color:#71717a;margin-top:6px">Due by ${dueDate}</div>
+  </div>
+
+  <div class="section-label">Invoice Details</div>
   <table class="table">
     <tr><td>Invoice number</td><td>${ar.arNumber}</td></tr>
-    <tr><td>Buyer</td><td>${ar.buyerName}</td></tr>
     <tr><td>Invoice amount</td><td>${invoiceAmount}</td></tr>
     <tr><td>Due date</td><td>${dueDate}</td></tr>
+    <tr><td>Payment terms</td><td>${mockPaymentTerms}</td></tr>
+    <tr><td>Currency</td><td>USD (USDC · Arc Testnet)</td></tr>
   </table>
-  <p>Please review the invoice details and confirm or dispute below.</p>
-  <a href="${confirmUrl}" class="btn">Review &amp; Confirm Invoice</a>
+
+  <div class="section-label">Parties</div>
+  <table class="table">
+    <tr><td>Buyer</td><td>${ar.buyerName}</td></tr>
+    <tr><td>Seller / Merchant</td><td>Helios Exports Ltd.</td></tr>
+    <tr><td>Financier</td><td>TMX Capital</td></tr>
+  </table>
+
+  <div class="section-label">Goods &amp; Shipment</div>
+  <table class="table">
+    <tr><td>Description of goods</td><td>${mockGoods}</td></tr>
+    <tr><td>Shipment reference</td><td>${mockShipmentRef}</td></tr>
+    <tr><td>Origin</td><td>${mockOrigin}</td></tr>
+    <tr><td>Destination</td><td>${mockDestination}</td></tr>
+    <tr><td>Incoterms</td><td>${mockIncoterms}</td></tr>
+  </table>
+
+  <p style="margin-top:20px">Please review the details above and confirm or dispute this invoice using the button below.</p>
+  <a href="${confirmUrl}" class="btn">Review &amp; Verify Invoice →</a>
   <p class="footer">This link is valid for 7 days. If you did not expect this email or have questions, please contact your account manager.<br>TMX Collateral · https://tmx.collateral</p>
 </div>
 </body>
