@@ -22,7 +22,7 @@ CREATE TABLE "wallets" (
     "user_id" UUID NOT NULL,
     "wallet_address" TEXT NOT NULL,
     "stablecoin" TEXT NOT NULL DEFAULT 'USDC',
-    "network" TEXT NOT NULL DEFAULT 'Polygon',
+    "network" TEXT NOT NULL DEFAULT 'Arc Testnet',
     "balance" DECIMAL(20,2) NOT NULL DEFAULT 0,
     "created_at" TIMESTAMPTZ(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
@@ -55,7 +55,7 @@ CREATE TABLE "escrows" (
     "ar_id" UUID NOT NULL,
     "wallet_address" TEXT NOT NULL,
     "stablecoin" TEXT NOT NULL DEFAULT 'USDC',
-    "network" TEXT NOT NULL DEFAULT 'Polygon',
+    "network" TEXT NOT NULL DEFAULT 'Arc Testnet',
     "escrow_status" TEXT NOT NULL DEFAULT 'Created',
     "buyer_funded_amount" DECIMAL(20,2) NOT NULL DEFAULT 0,
     "financed_amount" DECIMAL(20,2) NOT NULL DEFAULT 0,
