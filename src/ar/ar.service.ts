@@ -7,7 +7,9 @@ import {
 import { randomBytes } from 'crypto';
 import { Resend } from 'resend';
 import { PrismaService } from '../prisma.service';
-import { ArStage, Prisma } from '@prisma/client';
+import { ArStage, Pool, Prisma } from '@prisma/client';
+import { round2 } from '../pools/pool-math';
+import { quoteFee } from './fee-math';
 import {
   CreateARDto,
   ApproveAndCreateRouteDto,
@@ -182,24 +184,184 @@ export class ARService {
       this.prisma.buyerKyc.findUnique({ where: { arId: ar.id } }),
     ]);
 
+    const poolPosition = positions.find((p) => p.poolId);
+    const pool = poolPosition?.poolId
+      ? await this.prisma.pool.findUnique({
+          where: { id: poolPosition.poolId },
+        })
+      : null;
+    const payout = await this.sellerPayout(ar.merchantId, ar);
+
     return {
       ar,
       escrow: escrow ?? null,
       transactions,
       merchant: merchant ?? null,
+      // How the seller is paid, for the financer's screens.
+      merchantPayout: { method: payout.method, label: payout.label },
       positions,
       events,
       settlement: settlementConfigs[0] ?? null,
       confirmation: buyerConfirmations[0] ?? null,
       assignment: receivableAssignments[0] ?? null,
       kyc: buyerKyc ?? null,
+      pool: pool ?? null,
     };
+  }
+
+  // ─── Pool pricing ─────────────────────────────────────────────────────────
+
+  /**
+   * Price an invoice from the pool the seller picked. Returns the columns to
+   * store on the invoice: `apr` becomes the pool's yearly rate, and the fee is
+   * split into the investors' yield and the platform fee.
+   */
+  private pricingFromPool(
+    pool: Pool,
+    invoiceAmount: number,
+    financingAmount: number,
+  ) {
+    const quote = quoteFee({
+      invoiceAmount,
+      financingAmount,
+      apyPct: Number(pool.targetApy),
+      termDays: pool.lockDays,
+    });
+    if (financingAmount <= 0 || quote.sellerRemainder < 0) {
+      throw new BadRequestException(
+        'The amount paid upfront plus the fee is more than the invoice amount.',
+      );
+    }
+    return {
+      apr: Number(pool.targetApy),
+      requestedPoolId: pool.id,
+      feeTermDays: pool.lockDays,
+      investorYield: quote.investorYield,
+      platformFee: quote.platformFee,
+    };
+  }
+
+  // ─── Seller payout ────────────────────────────────────────────────────────
+
+  /**
+   * Where a seller's money goes. 'bank': converted to USD and paid to a bank
+   * account, so no wallet balance changes. 'wallet': USDC to the wallet they
+   * connected.
+   *
+   * `fixed` is what an invoice stored when it was submitted, and it wins: both
+   * payments of an invoice go to the same place even if the seller changes
+   * their default later. Without it the seller's default is used. `method` is
+   * null when nothing usable is set up; old-style invoices then still credit
+   * the wallet record.
+   */
+  private async sellerPayout(
+    merchantId: string,
+    fixed?: {
+      payoutMethod: string | null;
+      payoutBankAccountId: string | null;
+    } | null,
+  ) {
+    const [user, wallet] = await Promise.all([
+      this.prisma.appUser.findUnique({ where: { id: merchantId } }),
+      this.prisma.wallet.findFirst({ where: { userId: merchantId } }),
+    ]);
+    const method = fixed?.payoutMethod ?? user?.payoutMethod ?? null;
+    if (method === 'bank') {
+      const bank = await this.prisma.bankAccount.findFirst({
+        where: {
+          userId: merchantId,
+          ...(fixed?.payoutBankAccountId
+            ? { id: fixed.payoutBankAccountId }
+            : {}),
+        },
+        orderBy: [{ isDefault: 'desc' }, { createdAt: 'asc' }],
+      });
+      if (bank) {
+        return {
+          method: 'bank' as const,
+          wallet,
+          bankAccountId: bank.id,
+          address: `Bank ****${bank.accountLast4}`,
+          label: `${bank.bankName} •••• ${bank.accountLast4} (USD)`,
+        };
+      }
+    }
+    if (method === 'wallet' && wallet?.connectedAt) {
+      return {
+        method: 'wallet' as const,
+        wallet,
+        bankAccountId: null,
+        address: wallet.walletAddress,
+        label: `Wallet ${wallet.walletAddress} (USDC)`,
+      };
+    }
+    return {
+      method: null,
+      wallet,
+      bankAccountId: null,
+      address: wallet?.walletAddress ?? '0xMerchant',
+      label: null,
+    };
+  }
+
+  /** Pay a seller. A bank payout leaves the wallet balance alone. */
+  private async creditSeller(
+    payout: Awaited<ReturnType<ARService['sellerPayout']>>,
+    amount: number,
+  ) {
+    if (payout.method === 'bank' || !payout.wallet || amount <= 0) return;
+    await this.prisma.wallet.update({
+      where: { id: payout.wallet.id },
+      data: { balance: { increment: amount } },
+    });
   }
 
   // ─── Create AR ────────────────────────────────────────────────────────────
 
   async createAR(dto: CreateARDto) {
     this.logger.log(`[createAR] Creating AR for merchant ${dto.merchantId}`);
+    let pricing: ReturnType<ARService['pricingFromPool']> | null = null;
+    // Where the seller is paid for this invoice, fixed now for both payments.
+    let payoutChoice: {
+      payoutMethod: string;
+      payoutBankAccountId: string | null;
+    } | null = null;
+    if (dto.poolId) {
+      const pool = await this.prisma.pool.findUnique({
+        where: { id: dto.poolId },
+      });
+      if (!pool) throw new NotFoundException('Financing pool not found');
+      if (pool.status !== 'Open') {
+        throw new BadRequestException(
+          `${pool.name} is not open for new invoices`,
+        );
+      }
+      const payout = await this.sellerPayout(
+        dto.merchantId,
+        dto.payoutMethod
+          ? {
+              payoutMethod: dto.payoutMethod,
+              payoutBankAccountId: dto.payoutBankAccountId ?? null,
+            }
+          : null,
+      );
+      if (!payout.method) {
+        throw new BadRequestException(
+          dto.payoutMethod
+            ? 'That payout account is not connected. Choose another one.'
+            : 'Set up how you want to be paid (bank account or wallet) before submitting an invoice.',
+        );
+      }
+      payoutChoice = {
+        payoutMethod: payout.method,
+        payoutBankAccountId: payout.bankAccountId,
+      };
+      pricing = this.pricingFromPool(
+        pool,
+        dto.invoiceAmount,
+        dto.financingAmount,
+      );
+    }
     const arNumber = nextNumber('AR');
     const ar = await this.prisma.accountsReceivable.create({
       data: {
@@ -212,10 +374,22 @@ export class ARService {
         buyerRegNo: dto.buyerRegNo ?? null,
         invoiceAmount: dto.invoiceAmount,
         financingAmount: dto.financingAmount,
-        apr: dto.apr ?? 9.5,
+        // Pool pricing when the seller picked a pool, the old flat fee otherwise.
+        ...(pricing ?? { apr: dto.apr ?? 9.5 }),
+        ...(payoutChoice ?? {}),
         dueDate: new Date(dto.dueDate),
         riskScore: dto.riskScore ?? 72,
         currentStage: ArStage.Submitted,
+        cargoTradeRef: dto.cargoTradeRef ?? null,
+        cargoBlNumber: dto.cargoBlNumber ?? null,
+        cargoShipmentId: dto.cargoShipmentId ?? null,
+        cargoCommodity: dto.cargoCommodity ?? null,
+        cargoCarrier: dto.cargoCarrier ?? null,
+        cargoOrigin: dto.cargoOrigin ?? null,
+        cargoDestination: dto.cargoDestination ?? null,
+        cargoDeliveryDate: dto.cargoDeliveryDate
+          ? new Date(dto.cargoDeliveryDate)
+          : null,
       },
     });
     await this.prisma.stageEvent.create({
@@ -296,11 +470,16 @@ export class ARService {
     });
     const dueDate = ar.dueDate.toISOString().slice(0, 10);
 
-    // Mock shipment / goods details for email context
-    const mockGoods = 'Electronic Components (PCB Assemblies)';
-    const mockShipmentRef = `SHP-${ar.arNumber.replace('AR-', '')}`;
-    const mockOrigin = 'Singapore';
-    const mockDestination = 'Frankfurt, Germany';
+    // Shipment / goods details for email context: real cargo data when the
+    // merchant supplied it, otherwise the original mock values.
+    const mockGoods =
+      ar.cargoCommodity ?? 'Electronic Components (PCB Assemblies)';
+    const mockShipmentRef =
+      ar.cargoBlNumber ??
+      ar.cargoShipmentId ??
+      `SHP-${ar.arNumber.replace('AR-', '')}`;
+    const mockOrigin = ar.cargoOrigin ?? 'Singapore';
+    const mockDestination = ar.cargoDestination ?? 'Frankfurt, Germany';
     const mockIncoterms = 'CIF Frankfurt';
     const mockPaymentTerms = 'Net 30';
 
@@ -522,6 +701,25 @@ export class ARService {
   // ─── Approve + create route ────────────────────────────────────────────────
 
   async approveAndCreateRoute(arId: string, dto: ApproveAndCreateRouteDto) {
+    // Pool-priced invoice: reprice with the approved upfront amount before any
+    // stage change, so a bad amount cannot leave the invoice half approved.
+    const current = await this.prisma.accountsReceivable.findUnique({
+      where: { id: arId },
+    });
+    if (!current) throw new NotFoundException(`AR ${arId} not found`);
+    const requestedPool = current.requestedPoolId
+      ? await this.prisma.pool.findUnique({
+          where: { id: current.requestedPoolId },
+        })
+      : null;
+    const pricing = requestedPool
+      ? this.pricingFromPool(
+          requestedPool,
+          Number(current.invoiceAmount),
+          dto.financingAmount,
+        )
+      : null;
+
     await this.advanceStage(
       arId,
       dto.fromStage,
@@ -584,7 +782,7 @@ export class ARService {
       where: { id: arId },
       data: {
         financingAmount: dto.financingAmount,
-        apr: dto.apr,
+        ...(pricing ?? { apr: dto.apr }),
         dueDate: new Date(dto.dueDate),
       },
     });
@@ -835,29 +1033,66 @@ export class ARService {
   // ─── Send financing ────────────────────────────────────────────────────────
 
   async sendFinancing(arId: string, dto: SendFinancingDto) {
-    const [financierWallet, merchantWallet] = await Promise.all([
-      this.prisma.wallet.findFirst({ where: { userId: DEMO_FINANCIER_ID } }),
-      this.prisma.wallet.findFirst({ where: { userId: dto.merchantId } }),
-    ]);
+    const pool = dto.poolId
+      ? await this.prisma.pool.findUnique({ where: { id: dto.poolId } })
+      : null;
+    if (dto.poolId && !pool) {
+      throw new NotFoundException('Pool not found');
+    }
+    // A pool-priced invoice carries that pool's rate, so it must be funded
+    // from the pool the seller picked.
+    const priced = await this.prisma.accountsReceivable.findUnique({
+      where: { id: arId },
+      select: {
+        requestedPoolId: true,
+        payoutMethod: true,
+        payoutBankAccountId: true,
+      },
+    });
+    if (priced?.requestedPoolId && priced.requestedPoolId !== pool?.id) {
+      throw new BadRequestException(
+        'This invoice was priced for a specific pool. Fund it from that pool.',
+      );
+    }
+    if (pool && Number(pool.availableLiquidity) < dto.amount) {
+      throw new BadRequestException(
+        `Pool ${pool.name} does not have enough idle liquidity for this invoice.`,
+      );
+    }
 
-    if (financierWallet) {
+    const [financierWallet, payout] = await Promise.all([
+      this.prisma.wallet.findFirst({ where: { userId: DEMO_FINANCIER_ID } }),
+      this.sellerPayout(dto.merchantId, priced),
+    ]);
+    if (priced?.requestedPoolId && !payout.method) {
+      throw new BadRequestException(
+        'The seller has no payout method. Ask them to connect a bank account or a wallet.',
+      );
+    }
+
+    if (pool) {
+      // Pool-funded: capital moves from idle liquidity to deployed capital.
+      await this.prisma.pool.update({
+        where: { id: pool.id },
+        data: {
+          availableLiquidity: { decrement: dto.amount },
+          deployedCapital: { increment: dto.amount },
+        },
+      });
+    } else if (financierWallet) {
       await this.prisma.wallet.update({
         where: { id: financierWallet.id },
         data: { balance: { decrement: dto.amount } },
       });
     }
-    if (merchantWallet) {
-      await this.prisma.wallet.update({
-        where: { id: merchantWallet.id },
-        data: { balance: { increment: dto.amount } },
-      });
-    }
+    await this.creditSeller(payout, dto.amount);
 
     await this.prisma.financingPosition.create({
       data: {
         positionNumber: nextNumber('POS'),
         arId,
         financierId: DEMO_FINANCIER_ID,
+        poolId: pool?.id ?? null,
         principalAmount: dto.amount,
         apr: dto.apr,
         financingStatus: 'Active',
@@ -877,13 +1112,17 @@ export class ARService {
         txHash: dto.txHash ?? fakeTxHash(),
         arId,
         escrowId: dto.escrowId ?? null,
+        poolId: pool?.id ?? null,
         txType: 'Financing Sent to Merchant',
         amount: dto.amount,
         status: 'Confirmed',
         blockNumber: fakeBlockNumber(),
         network: 'Arc Testnet',
-        fromAddress: financierWallet?.walletAddress ?? '0xFinancier',
-        toAddress: merchantWallet?.walletAddress ?? '0xMerchant',
+        fromAddress:
+          pool?.contractAddress ??
+          financierWallet?.walletAddress ??
+          '0xFinancier',
+        toAddress: payout.address,
       },
     });
 
@@ -896,7 +1135,9 @@ export class ARService {
       arId,
       dto.fromStage ?? 'Buyer Acknowledged',
       'Financing Sent',
-      'Capital transferred to merchant · awaiting buyer repayment',
+      pool
+        ? `Funded from ${pool.name} · awaiting buyer repayment`
+        : 'Capital transferred to merchant · awaiting buyer repayment',
     );
   }
 
@@ -1034,68 +1275,126 @@ export class ARService {
   // ─── Distribute & close ───────────────────────────────────────────────────
 
   async distributeSettlement(arId: string, dto: DistributeSettlementDto) {
-    const [financierWallet, merchantWallet] = await Promise.all([
-      this.prisma.wallet.findFirst({ where: { userId: DEMO_FINANCIER_ID } }),
-      this.prisma.wallet.findFirst({ where: { userId: dto.merchantId } }),
-    ]);
+    const poolPosition = await this.prisma.financingPosition.findFirst({
+      where: { arId, poolId: { not: null } },
+    });
+    const pool = poolPosition?.poolId
+      ? await this.prisma.pool.findUnique({
+          where: { id: poolPosition.poolId },
+        })
+      : null;
 
-    const finCredit = dto.financierPrincipal + dto.financierInterest;
-    if (financierWallet) {
+    // Pool-priced invoice: the split was fixed at approval, so use the stored
+    // numbers and ignore what the client sent. Investors get the yield, the
+    // financer gets the platform fee, the seller gets the rest.
+    const ar = await this.prisma.accountsReceivable.findUnique({
+      where: { id: arId },
+    });
+    const [financierWallet, payout] = await Promise.all([
+      this.prisma.wallet.findFirst({ where: { userId: DEMO_FINANCIER_ID } }),
+      this.sellerPayout(dto.merchantId, ar),
+    ]);
+    const poolPriced =
+      !!pool && !!poolPosition && !!ar && ar.investorYield !== null;
+    if (poolPriced && !payout.method) {
+      throw new BadRequestException(
+        'The seller has no payout method. Ask them to connect a bank account or a wallet.',
+      );
+    }
+    const interest = poolPriced
+      ? Number(ar.investorYield)
+      : dto.financierInterest;
+    const platformFee = poolPriced ? Number(ar.platformFee ?? 0) : dto.fee;
+    const merchantResidual = poolPriced
+      ? Math.max(
+          0,
+          round2(
+            Number(ar.invoiceAmount) -
+              Number(poolPosition.principalAmount) -
+              interest -
+              platformFee,
+          ),
+        )
+      : dto.merchantResidual;
+
+    let finCredit = dto.financierPrincipal + interest;
+    if (pool && poolPosition) {
+      // Pool-funded: principal comes back out of deployed capital, and the
+      // yield raises the pool NAV (and so every investor's value).
+      // Use the position's own principal so the pool's books cannot drift.
+      const principal = Number(poolPosition.principalAmount);
+      finCredit = principal + interest;
+      await this.prisma.pool.update({
+        where: { id: pool.id },
+        data: {
+          availableLiquidity: { increment: principal + interest },
+          deployedCapital: { decrement: principal },
+          totalYieldPaid: { increment: interest },
+        },
+      });
+      if (poolPriced && financierWallet && platformFee > 0) {
+        await this.prisma.wallet.update({
+          where: { id: financierWallet.id },
+          data: { balance: { increment: platformFee } },
+        });
+      }
+    } else if (financierWallet) {
       await this.prisma.wallet.update({
         where: { id: financierWallet.id },
         data: { balance: { increment: finCredit } },
       });
     }
-    if (merchantWallet && dto.merchantResidual > 0) {
-      await this.prisma.wallet.update({
-        where: { id: merchantWallet.id },
-        data: { balance: { increment: dto.merchantResidual } },
-      });
-    }
+    await this.creditSeller(payout, merchantResidual);
 
     const txInserts: Prisma.TransactionCreateManyInput[] = [
       {
         txNumber: nextNumber('TX'),
         txHash: fakeTxHash(),
         arId,
-        txType: 'Financier Settlement',
+        poolId: pool?.id ?? null,
+        txType: pool ? 'Pool Repayment' : 'Financier Settlement',
         amount: finCredit,
         status: 'Confirmed',
         blockNumber: fakeBlockNumber(),
         network: 'Arc Testnet',
         fromAddress: dto.settlementWallet,
-        toAddress: financierWallet?.walletAddress ?? '0xFinancier',
+        toAddress:
+          pool?.contractAddress ??
+          financierWallet?.walletAddress ??
+          '0xFinancier',
       },
     ];
-    if (dto.merchantResidual > 0) {
+    if (merchantResidual > 0) {
       txInserts.push({
         txNumber: nextNumber('TX'),
         txHash: fakeTxHash(),
         arId,
         txType: 'Merchant Residual Payout',
-        amount: dto.merchantResidual,
+        amount: merchantResidual,
         status: 'Confirmed',
         blockNumber: fakeBlockNumber(),
         network: 'Arc Testnet',
         fromAddress: dto.settlementWallet,
-        toAddress:
-          dto.merchantPayoutAddress ||
-          merchantWallet?.walletAddress ||
-          '0xMerchant',
+        // A chosen payout method wins; old-style invoices keep the address sent.
+        toAddress: payout.method
+          ? payout.address
+          : dto.merchantPayoutAddress || payout.address,
       });
     }
-    if (dto.fee > 0) {
+    if (platformFee > 0) {
       txInserts.push({
         txNumber: nextNumber('TX'),
         txHash: fakeTxHash(),
         arId,
         txType: 'Platform Fee',
-        amount: dto.fee,
+        amount: platformFee,
         status: 'Confirmed',
         blockNumber: fakeBlockNumber(),
         network: 'Arc Testnet',
         fromAddress: dto.settlementWallet,
-        toAddress: '0xTreasury',
+        toAddress: poolPriced
+          ? (financierWallet?.walletAddress ?? '0xTreasury')
+          : '0xTreasury',
       });
     }
     await this.prisma.transaction.createMany({ data: txInserts });

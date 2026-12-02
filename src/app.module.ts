@@ -16,6 +16,9 @@ import { WalletsModule } from './wallets/wallets.module';
 import { PositionsModule } from './positions/positions.module';
 import { AppUsersModule } from './app-users/app-users.module';
 import { PublicModule } from './public/public.module';
+import { BankingModule } from './banking/banking.module';
+import { PoolsModule } from './pools/pools.module';
+import { DemoModule } from './demo/demo.module';
 
 @Module({
   imports: [
@@ -25,10 +28,12 @@ import { PublicModule } from './public/public.module';
       secret: process.env.FINGERPRINT!,
       signOptions: { expiresIn: '7d' },
     }),
+    // Requests allowed per minute, per client and endpoint. The pages refresh
+    // their data every few seconds, so a low limit blocks normal use.
     ThrottlerModule.forRoot([
       {
         ttl: 60_000,
-        limit: 20,
+        limit: Number(process.env.RATE_LIMIT_PER_MINUTE) || 600,
       },
     ]),
     HttpModule,
@@ -42,6 +47,9 @@ import { PublicModule } from './public/public.module';
     PositionsModule,
     AppUsersModule,
     PublicModule,
+    BankingModule,
+    PoolsModule,
+    DemoModule,
   ],
   controllers: [AppController],
   providers: [

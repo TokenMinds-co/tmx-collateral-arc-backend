@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, Param, Post } from '@nestjs/common';
 import {
   ApiTags,
   ApiOperation,
@@ -40,6 +40,23 @@ export class WalletsController {
   @ApiOperation({ summary: 'Get wallet by user ID' })
   getByUser(@Param('userId') userId: string) {
     return this.svc.getByUser(userId);
+  }
+
+  @Post('user/:userId/connect')
+  @HttpCode(200)
+  @ApiOperation({
+    summary:
+      'Investor or seller: connect their own wallet (simulated in the demo)',
+  })
+  connect(@Param('userId') userId: string) {
+    return this.svc.connectOwnWallet(userId);
+  }
+
+  @Post('user/:userId/disconnect')
+  @HttpCode(200)
+  @ApiOperation({ summary: 'Investor or seller: disconnect their wallet' })
+  disconnect(@Param('userId') userId: string) {
+    return this.svc.disconnectOwnWallet(userId);
   }
 
   @Post('user/:userId/action')
