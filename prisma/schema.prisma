@@ -75,11 +75,16 @@ model AppUser {
   companyName   String   @map("company_name")
   email         String   @unique
   walletAddress String?  @map("wallet_address")
+  // Sellers: how they are paid, 'bank' or 'wallet'. Null until they set one up.
+  payoutMethod  String?  @map("payout_method")
   createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
   accountsReceivable AccountsReceivable[]
   wallets            Wallet[]
   financingPositions FinancingPosition[]
+  managedPools       Pool[]
+  poolPositions      PoolPosition[]
+  bankAccount        BankAccount?
 
   @@map("app_users")
 }
@@ -89,8 +94,11 @@ model Wallet {
   userId        String   @map("user_id") @db.Uuid
   walletAddress String   @map("wallet_address")
   stablecoin    String   @default("USDC")
-  network       String   @default("Polygon")
+  network       String   @default("Arc Testnet")
   balance       Decimal  @default(0) @db.Decimal(20, 2)
+  // Investors only: when they connected this (mock) external wallet. Null
+  // means not connected, so it cannot be used to deposit or receive payouts.
+  connectedAt   DateTime? @map("connected_at") @db.Timestamptz(6)
   createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
   user AppUser @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -115,10 +123,26 @@ model AccountsReceivable {
   dueDate                 DateTime  @map("due_date") @db.Date
   riskScore               Int       @default(70) @map("risk_score")
   apr                     Decimal   @default(9.5) @db.Decimal(5, 2)
+  cargoTradeRef           String?   @map("cargo_trade_ref")
+  cargoBlNumber           String?   @map("cargo_bl_number")
+  cargoShipmentId         String?   @map("cargo_shipment_id")
+  cargoCommodity          String?   @map("cargo_commodity")
+  cargoCarrier            String?   @map("cargo_carrier")
+  cargoOrigin             String?   @map("cargo_origin")
+  cargoDestination        String?   @map("cargo_destination")
+  cargoDeliveryDate       DateTime? @map("cargo_delivery_date") @db.Date
+  // Pool pricing: the seller picks a pool when submitting the invoice. `apr`
+  // is then the pool's yearly rate, and the fee is split into the investors'
+  // yield and the platform fee. All null on invoices priced the old flat way.
+  requestedPoolId         String?   @map("requested_pool_id") @db.Uuid
+  feeTermDays             Int?      @map("fee_term_days")
+  investorYield           Decimal?  @map("investor_yield") @db.Decimal(20, 2)
+  platformFee             Decimal?  @map("platform_fee") @db.Decimal(20, 2)
   createdAt               DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt               DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   merchant              AppUser                @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  requestedPool         Pool?                  @relation(fields: [requestedPoolId], references: [id], onDelete: SetNull)
   escrows               Escrow[]
   transactions          Transaction[]
   financingPositions    FinancingPosition[]
@@ -137,7 +161,7 @@ model Escrow {
   arId              String    @map("ar_id") @db.Uuid
   walletAddress     String    @map("wallet_address")
   stablecoin        String    @default("USDC")
-  network           String    @default("Polygon")
+  network           String    @default("Arc Testnet")
   escrowStatus      String    @default("Created") @map("escrow_status")
   buyerFundedAmount Decimal   @default(0) @map("buyer_funded_amount") @db.Decimal(20, 2)
   financedAmount    Decimal   @default(0) @map("financed_amount") @db.Decimal(20, 2)
@@ -158,6 +182,7 @@ model FinancingPosition {
   positionNumber  String    @unique @map("position_number")
   arId            String    @map("ar_id") @db.Uuid
   financierId     String    @map("financier_id") @db.Uuid
+  poolId          String?   @map("pool_id") @db.Uuid
   principalAmount Decimal   @map("principal_amount") @db.Decimal(20, 2)
   apr             Decimal   @db.Decimal(5, 2)
   financingStatus String    @default("Active") @map("financing_status")
@@ -166,6 +191,7 @@ model FinancingPosition {
 
   ar        AccountsReceivable @relation(fields: [arId], references: [id], onDelete: Cascade)
   financier AppUser            @relation(fields: [financierId], references: [id])
+  pool      Pool?              @relation(fields: [poolId], references: [id], onDelete: SetNull)
 
   @@map("financing_positions")
 }
@@ -176,6 +202,7 @@ model Transaction {
   txHash      String   @map("tx_hash")
   arId        String?  @map("ar_id") @db.Uuid
   escrowId    String?  @map("escrow_id") @db.Uuid
+  poolId      String?  @map("pool_id") @db.Uuid
   txType      String   @map("tx_type")
   amount      Decimal  @db.Decimal(20, 2)
   status      String   @default("Confirmed")
@@ -187,6 +214,7 @@ model Transaction {
 
   ar     AccountsReceivable? @relation(fields: [arId], references: [id], onDelete: SetNull)
   escrow Escrow?             @relation(fields: [escrowId], references: [id], onDelete: SetNull)
+  pool   Pool?               @relation(fields: [poolId], references: [id], onDelete: SetNull)
 
   @@map("transactions")
 }
@@ -263,6 +291,77 @@ model SettlementConfig {
   ar AccountsReceivable @relation(fields: [arId], references: [id], onDelete: Cascade)
 
   @@map("settlement_config")
+}
+
+// ─── Investor pools (demo: balances are simulated in the database) ───────────
+
+model Pool {
+  id                 String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  poolNumber         String   @unique @map("pool_number")
+  name               String
+  description        String?
+  managerId          String   @map("manager_id") @db.Uuid
+  stablecoin         String   @default("USDC")
+  network            String   @default("Arc Testnet")
+  contractAddress    String   @map("contract_address")
+  targetApy          Decimal  @map("target_apy") @db.Decimal(5, 2)
+  lockDays           Int      @default(60) @map("lock_days")
+  maxSize            Decimal  @map("max_size") @db.Decimal(20, 2)
+  status             String   @default("Open")
+  availableLiquidity Decimal  @default(0) @map("available_liquidity") @db.Decimal(20, 2)
+  deployedCapital    Decimal  @default(0) @map("deployed_capital") @db.Decimal(20, 2)
+  totalShares        Decimal  @default(0) @map("total_shares") @db.Decimal(30, 8)
+  totalYieldPaid     Decimal  @default(0) @map("total_yield_paid") @db.Decimal(20, 2)
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  manager            AppUser             @relation(fields: [managerId], references: [id])
+  positions          PoolPosition[]
+  financingPositions FinancingPosition[]
+  transactions       Transaction[]
+  requestedInvoices  AccountsReceivable[]
+
+  @@map("pools")
+}
+
+model PoolPosition {
+  id              String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  poolId          String   @map("pool_id") @db.Uuid
+  investorId      String   @map("investor_id") @db.Uuid
+  shares          Decimal  @default(0) @db.Decimal(30, 8)
+  depositedAmount Decimal  @default(0) @map("deposited_amount") @db.Decimal(20, 2)
+  withdrawnAmount Decimal  @default(0) @map("withdrawn_amount") @db.Decimal(20, 2)
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  pool     Pool    @relation(fields: [poolId], references: [id], onDelete: Cascade)
+  investor AppUser @relation(fields: [investorId], references: [id])
+
+  @@unique([poolId, investorId])
+  @@map("pool_positions")
+}
+
+// One linked bank account per user. The virtual* fields are the simulated
+// "funding account" the platform shows the investor. Only the last four
+// digits of the real account number are stored.
+model BankAccount {
+  id                   String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId               String   @unique @map("user_id") @db.Uuid
+  bankName             String   @map("bank_name")
+  accountHolder        String   @map("account_holder")
+  accountLast4         String   @map("account_last4")
+  country              String?
+  currency             String   @default("USD")
+  status               String   @default("Verified")
+  virtualBankName      String   @map("virtual_bank_name")
+  virtualAccountNumber String   @map("virtual_account_number")
+  virtualReference     String   @map("virtual_reference")
+  createdAt            DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt            DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  user AppUser @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("bank_accounts")
 }
 
 model BuyerKyc {

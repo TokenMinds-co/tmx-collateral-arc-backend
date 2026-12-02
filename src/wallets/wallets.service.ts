@@ -1,5 +1,12 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { PrismaService } from '../prisma.service';
+
+/** Test USDC an investor's mock-connected wallet starts with when it is empty. */
+const MOCK_WALLET_FUNDS = 250_000;
 
 const HEX = '0123456789abcdef';
 function fakeWalletAddress() {
@@ -40,6 +47,69 @@ export class WalletsService {
     if (!wallet)
       throw new NotFoundException(`Wallet for user ${userId} not found`);
     return wallet;
+  }
+
+  // ─── The user's own crypto wallet (mock connect) ─────────────────────────
+  // Investors fund pools from their own wallet or a bank account, and sellers
+  // are paid to their own wallet or a bank account. The platform does not
+  // hold a wallet for them. In the demo "connecting" is simulated: no real
+  // wallet is involved, and an investor's empty wallet is given some test
+  // USDC so there is something to deposit.
+
+  private async ownWallet(userId: string) {
+    const user = await this.prisma.appUser.findUnique({
+      where: { id: userId },
+    });
+    if (!user || (user.role !== 'investor' && user.role !== 'merchant')) {
+      throw new BadRequestException(
+        'Only investors and sellers can connect their own wallet',
+      );
+    }
+    const wallet = await this.prisma.wallet.findFirst({ where: { userId } });
+    if (!wallet)
+      throw new NotFoundException(`Wallet for user ${userId} not found`);
+    return { user, wallet };
+  }
+
+  async connectOwnWallet(userId: string) {
+    const { user, wallet } = await this.ownWallet(userId);
+    const giveTestFunds =
+      user.role === 'investor' && Number(wallet.balance) <= 0;
+    const updated = await this.prisma.wallet.update({
+      where: { id: wallet.id },
+      data: {
+        connectedAt: wallet.connectedAt ?? new Date(),
+        ...(giveTestFunds ? { balance: MOCK_WALLET_FUNDS } : {}),
+      },
+    });
+    // The first thing a seller connects becomes their payout method.
+    if (user.role === 'merchant' && !user.payoutMethod) {
+      await this.prisma.appUser.update({
+        where: { id: userId },
+        data: { payoutMethod: 'wallet' },
+      });
+    }
+    return updated;
+  }
+
+  /** The wallet keeps its USDC; it just can no longer be used on the platform. */
+  async disconnectOwnWallet(userId: string) {
+    const { user, wallet } = await this.ownWallet(userId);
+    const updated = await this.prisma.wallet.update({
+      where: { id: wallet.id },
+      data: { connectedAt: null },
+    });
+    // A seller paid to this wallet falls back to their bank, if one is linked.
+    if (user.payoutMethod === 'wallet') {
+      const bank = await this.prisma.bankAccount.findUnique({
+        where: { userId },
+      });
+      await this.prisma.appUser.update({
+        where: { id: userId },
+        data: { payoutMethod: bank ? 'bank' : null },
+      });
+    }
+    return updated;
   }
 
   async walletAction(
