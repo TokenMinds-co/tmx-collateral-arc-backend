@@ -1,8 +1,8 @@
 # Build stage
 FROM node:23.7-alpine AS builder
 
-# Enable corepack for pnpm
-RUN corepack enable pnpm
+# Install a pinned pnpm (unpinned corepack pulls the latest pnpm, which breaks on this Node version)
+RUN npm install -g pnpm@9
 
 # Set working directory
 WORKDIR /app
@@ -24,8 +24,8 @@ RUN pnpm exec prisma generate && \
 # Production stage
 FROM node:23.7-alpine AS production
 
-# Enable corepack for pnpm
-RUN corepack enable pnpm
+# Install a pinned pnpm (unpinned corepack pulls the latest pnpm, which breaks on this Node version)
+RUN npm install -g pnpm@9
 
 # Set working directory
 WORKDIR /app
