@@ -1,6 +1,7 @@
 import {
   IsIn,
   IsInt,
+  IsUUID,
   IsNumber,
   IsOptional,
   IsPositive,
@@ -29,6 +30,8 @@ export class PoolAmountDto {
   @IsOptional()
   @IsIn(['wallet', 'bank'])
   payoutTo?: 'wallet' | 'bank';
+  /** Deposits from a bank: which of the investor's accounts. Default: their default account. */
+  @ApiPropertyOptional() @IsOptional() @IsUUID() bankAccountId?: string;
 }
 
 export class CreatePoolDto {

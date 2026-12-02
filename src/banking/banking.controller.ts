@@ -21,17 +21,18 @@ export class BankingController {
   constructor(private readonly svc: BankingService) {}
 
   @Get('user/:userId')
-  @ApiOperation({ summary: 'Linked bank account for a user (or null)' })
+  @ApiOperation({ summary: 'Bank accounts of a user, default first' })
   getAccount(@Param('userId') userId: string) {
     return this.svc.getAccount(userId);
   }
 
-  @Get('user/:userId/payout')
+  @Get('user/:userId/setup')
   @ApiOperation({
-    summary: 'Seller payout setup: method in use, bank and wallet',
+    summary:
+      'Bank accounts and wallet of a user, what still uses each, and the default payout method',
   })
-  payoutSetup(@Param('userId') userId: string) {
-    return this.svc.getPayoutSetup(userId);
+  setup(@Param('userId') userId: string) {
+    return this.svc.getSetup(userId);
   }
 
   @Post('user/:userId/payout-method')
@@ -45,15 +46,30 @@ export class BankingController {
   }
 
   @Post('user/:userId/link')
-  @ApiOperation({ summary: 'Link a bank account (simulated verification)' })
+  @ApiOperation({ summary: 'Add a bank account (simulated verification)' })
   link(@Param('userId') userId: string, @Body() dto: LinkBankAccountDto) {
     return this.svc.link(userId, dto);
   }
 
-  @Delete('user/:userId')
-  @ApiOperation({ summary: 'Disconnect the linked bank account' })
-  unlink(@Param('userId') userId: string) {
-    return this.svc.unlink(userId);
+  @Post('user/:userId/accounts/:accountId/default')
+  @HttpCode(200)
+  @ApiOperation({ summary: 'Make this bank account the default' })
+  setDefault(
+    @Param('userId') userId: string,
+    @Param('accountId') accountId: string,
+  ) {
+    return this.svc.setDefault(userId, accountId);
+  }
+
+  @Delete('user/:userId/accounts/:accountId')
+  @ApiOperation({
+    summary: 'Remove a bank account (refused while an invoice or pool uses it)',
+  })
+  unlink(
+    @Param('userId') userId: string,
+    @Param('accountId') accountId: string,
+  ) {
+    return this.svc.unlink(userId, accountId);
   }
 
   @Post('user/:userId/onramp')

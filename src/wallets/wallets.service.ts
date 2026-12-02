@@ -4,6 +4,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma.service';
+import { inUseMessage, isInUse, walletUsage } from '../banking/account-usage';
 
 /** Test USDC an investor's mock-connected wallet starts with when it is empty. */
 const MOCK_WALLET_FUNDS = 250_000;
@@ -95,13 +96,19 @@ export class WalletsService {
   /** The wallet keeps its USDC; it just can no longer be used on the platform. */
   async disconnectOwnWallet(userId: string) {
     const { user, wallet } = await this.ownWallet(userId);
+    // An open invoice paid to this wallet, or a pool position funded from
+    // it, still needs it.
+    const usage = await walletUsage(this.prisma, userId);
+    if (isInUse(usage)) {
+      throw new BadRequestException(inUseMessage('wallet', usage));
+    }
     const updated = await this.prisma.wallet.update({
       where: { id: wallet.id },
       data: { connectedAt: null },
     });
     // A seller paid to this wallet falls back to their bank, if one is linked.
     if (user.payoutMethod === 'wallet') {
-      const bank = await this.prisma.bankAccount.findUnique({
+      const bank = await this.prisma.bankAccount.findFirst({
         where: { userId },
       });
       await this.prisma.appUser.update({

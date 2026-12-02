@@ -171,6 +171,7 @@ export class PoolsService {
       this.prisma.poolPosition.findMany({
         where: { investorId },
         include: {
+          fundingBankAccount: true,
           pool: {
             include: {
               positions: { select: { shares: true } },
@@ -210,6 +211,15 @@ export class PoolsService {
         withdrawnAmount: Number(p.withdrawnAmount),
         currentValue: value,
         earnedYield: round2(value - deposited),
+        // Where this position's money came from, and so where it goes back to.
+        fundingMethod: p.fundingMethod,
+        fundingBankAccountId: p.fundingBankAccountId,
+        fundingLabel:
+          p.fundingMethod === 'bank' && p.fundingBankAccount
+            ? `${p.fundingBankAccount.bankName} •••• ${p.fundingBankAccount.accountLast4}`
+            : p.fundingMethod === 'wallet' && wallet
+              ? `Wallet ${wallet.walletAddress.slice(0, 6)}…${wallet.walletAddress.slice(-4)}`
+              : null,
       };
     });
 
@@ -315,8 +325,38 @@ export class PoolsService {
     }
 
     // Two ways to pay: USDC from the investor's own connected wallet, or USD
-    // from the linked bank account, converted to USDC on the way in.
-    const fromBank = dto.fundingSource === 'bank';
+    // from a linked bank account, converted to USDC on the way in.
+    // A position that already holds money keeps the source it started with,
+    // so withdrawals can go back to the same place.
+    const held = await this.prisma.poolPosition.findUnique({
+      where: {
+        poolId_investorId: { poolId: pool.id, investorId: investor.id },
+      },
+    });
+    const fixed =
+      held && Number(held.shares) > 0 && held.fundingMethod ? held : null;
+    const fromBank = fixed
+      ? fixed.fundingMethod === 'bank'
+      : dto.fundingSource === 'bank';
+    const bank = fromBank
+      ? await this.banking.resolveAccount(
+          dto.investorId,
+          fixed ? fixed.fundingBankAccountId : dto.bankAccountId,
+        )
+      : null;
+    if (
+      fixed &&
+      ((dto.fundingSource && (dto.fundingSource === 'bank') !== fromBank) ||
+        (bank && dto.bankAccountId && dto.bankAccountId !== bank.id))
+    ) {
+      throw new BadRequestException(
+        `Your money in this pool came from ${
+          bank
+            ? `${bank.bankName} •••• ${bank.accountLast4}`
+            : 'your crypto wallet'
+        }. Add to it from the same place.`,
+      );
+    }
     const before = await this.prisma.wallet.findFirst({
       where: { userId: dto.investorId },
     });
@@ -336,8 +376,8 @@ export class PoolsService {
     // straight on into the pool, so the wallet balance ends up unchanged.
     // Every pool check above must pass before this runs, so a rejected deposit
     // never leaves converted funds behind.
-    if (fromBank) {
-      await this.banking.onramp(dto.investorId, amount);
+    if (bank) {
+      await this.banking.onramp(dto.investorId, amount, bank.id);
     }
 
     // Load the wallet only now, so the balance includes the on-ramp credit.
@@ -371,12 +411,16 @@ export class PoolsService {
         update: {
           shares: { increment: shares },
           depositedAmount: { increment: amount },
+          fundingMethod: fromBank ? 'bank' : 'wallet',
+          fundingBankAccountId: bank?.id ?? null,
         },
         create: {
           poolId: pool.id,
           investorId: investor.id,
           shares,
           depositedAmount: amount,
+          fundingMethod: fromBank ? 'bank' : 'wallet',
+          fundingBankAccountId: bank?.id ?? null,
         },
       }),
       this.prisma.transaction.create({
@@ -421,17 +465,6 @@ export class PoolsService {
     if (!pool) throw new NotFoundException('Pool not found');
     if (!wallet) throw new NotFoundException('Investor wallet not found');
 
-    // Two payout routes: USDC to the connected wallet, or USD to the bank.
-    // Check the route before any balance changes.
-    const toBank = dto.payoutTo === 'bank';
-    if (toBank) {
-      await this.banking.assertCanTransfer(dto.investorId, amount);
-    } else if (!wallet.connectedAt) {
-      throw new BadRequestException(
-        'Connect a wallet first, or withdraw to your bank account',
-      );
-    }
-
     const position = await this.prisma.poolPosition.findUnique({
       where: {
         poolId_investorId: { poolId: pool.id, investorId: dto.investorId },
@@ -440,6 +473,32 @@ export class PoolsService {
     const heldShares = position ? Number(position.shares) : 0;
     if (!position || heldShares <= 0) {
       throw new BadRequestException('No position in this pool');
+    }
+
+    // The money goes back where it came from: USD to the bank account the
+    // position was funded from, or USDC to the wallet. Only a position from
+    // before this rule (no source stored) lets the investor choose.
+    // Check the route before any balance changes.
+    const source = position.fundingMethod;
+    const toBank = source ? source === 'bank' : dto.payoutTo === 'bank';
+    if (source && dto.payoutTo && (dto.payoutTo === 'bank') !== toBank) {
+      throw new BadRequestException(
+        `Your money in this pool came from your ${
+          toBank ? 'bank account' : 'crypto wallet'
+        }. Withdrawals go back to the same place.`,
+      );
+    }
+    const bank = toBank
+      ? await this.banking.assertCanTransfer(
+          dto.investorId,
+          amount,
+          position.fundingBankAccountId,
+        )
+      : null;
+    if (!toBank && !wallet.connectedAt) {
+      throw new BadRequestException(
+        'Connect a wallet first, or withdraw to your bank account',
+      );
     }
 
     const available = Number(pool.availableLiquidity);
@@ -485,6 +544,10 @@ export class PoolsService {
           shares: { decrement: sharesBurned },
           depositedAmount: { decrement: principalReduction },
           withdrawnAmount: { increment: amount },
+          // An emptied position no longer ties up its bank account or wallet.
+          ...(burnAll
+            ? { fundingMethod: null, fundingBankAccountId: null }
+            : {}),
         },
       }),
       this.prisma.transaction.create({
@@ -505,8 +568,8 @@ export class PoolsService {
 
     // Bank payout: the USDC that just left the pool is converted to USD and
     // paid out, so the wallet balance ends up unchanged.
-    if (toBank) {
-      await this.banking.offramp(dto.investorId, amount);
+    if (bank) {
+      await this.banking.offramp(dto.investorId, amount, bank.id);
     }
 
     this.logger.log(

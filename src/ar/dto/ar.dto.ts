@@ -4,6 +4,7 @@ import {
   IsString,
   IsNumber,
   IsDateString,
+  IsIn,
   IsUUID,
 } from 'class-validator';
 import { Type } from 'class-transformer';
@@ -28,6 +29,16 @@ export class CreateARDto {
    * priced from that pool's yearly rate and term, and `apr` is ignored.
    */
   @ApiPropertyOptional() @IsOptional() @IsUUID() poolId?: string;
+  /**
+   * Where the seller wants to be paid for this invoice: one of their bank
+   * accounts, or their wallet. Defaults to their default payout method. It is
+   * stored on the invoice and used for both payments.
+   */
+  @ApiPropertyOptional({ enum: ['bank', 'wallet'] })
+  @IsOptional()
+  @IsIn(['bank', 'wallet'])
+  payoutMethod?: 'bank' | 'wallet';
+  @ApiPropertyOptional() @IsOptional() @IsUUID() payoutBankAccountId?: string;
   @ApiProperty() @IsDateString() dueDate: string;
   @ApiPropertyOptional()
   @Type(() => Number)

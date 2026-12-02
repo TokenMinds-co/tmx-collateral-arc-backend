@@ -84,22 +84,22 @@ model AppUser {
   financingPositions FinancingPosition[]
   managedPools       Pool[]
   poolPositions      PoolPosition[]
-  bankAccount        BankAccount?
+  bankAccounts       BankAccount[]
 
   @@map("app_users")
 }
 
 model Wallet {
-  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  userId        String   @map("user_id") @db.Uuid
-  walletAddress String   @map("wallet_address")
-  stablecoin    String   @default("USDC")
-  network       String   @default("Arc Testnet")
-  balance       Decimal  @default(0) @db.Decimal(20, 2)
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId        String    @map("user_id") @db.Uuid
+  walletAddress String    @map("wallet_address")
+  stablecoin    String    @default("USDC")
+  network       String    @default("Arc Testnet")
+  balance       Decimal   @default(0) @db.Decimal(20, 2)
   // Investors only: when they connected this (mock) external wallet. Null
   // means not connected, so it cannot be used to deposit or receive payouts.
   connectedAt   DateTime? @map("connected_at") @db.Timestamptz(6)
-  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
 
   user AppUser @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -138,11 +138,16 @@ model AccountsReceivable {
   feeTermDays             Int?      @map("fee_term_days")
   investorYield           Decimal?  @map("investor_yield") @db.Decimal(20, 2)
   platformFee             Decimal?  @map("platform_fee") @db.Decimal(20, 2)
+  // Where the seller is paid for this invoice, fixed when it is submitted:
+  // 'bank' (with the account) or 'wallet'. Both payments use it.
+  payoutMethod            String?   @map("payout_method")
+  payoutBankAccountId     String?   @map("payout_bank_account_id") @db.Uuid
   createdAt               DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt               DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   merchant              AppUser                @relation(fields: [merchantId], references: [id], onDelete: Cascade)
   requestedPool         Pool?                  @relation(fields: [requestedPoolId], references: [id], onDelete: SetNull)
+  payoutBankAccount     BankAccount?           @relation(fields: [payoutBankAccountId], references: [id], onDelete: SetNull)
   escrows               Escrow[]
   transactions          Transaction[]
   financingPositions    FinancingPosition[]
@@ -315,7 +320,7 @@ model Pool {
   createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt          DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  manager            AppUser             @relation(fields: [managerId], references: [id])
+  manager            AppUser              @relation(fields: [managerId], references: [id])
   positions          PoolPosition[]
   financingPositions FinancingPosition[]
   transactions       Transaction[]
@@ -325,17 +330,22 @@ model Pool {
 }
 
 model PoolPosition {
-  id              String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  poolId          String   @map("pool_id") @db.Uuid
-  investorId      String   @map("investor_id") @db.Uuid
-  shares          Decimal  @default(0) @db.Decimal(30, 8)
-  depositedAmount Decimal  @default(0) @map("deposited_amount") @db.Decimal(20, 2)
-  withdrawnAmount Decimal  @default(0) @map("withdrawn_amount") @db.Decimal(20, 2)
-  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt       DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  id                   String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  poolId               String   @map("pool_id") @db.Uuid
+  investorId           String   @map("investor_id") @db.Uuid
+  shares               Decimal  @default(0) @db.Decimal(30, 8)
+  depositedAmount      Decimal  @default(0) @map("deposited_amount") @db.Decimal(20, 2)
+  withdrawnAmount      Decimal  @default(0) @map("withdrawn_amount") @db.Decimal(20, 2)
+  // Where this position's money came from: 'bank' (with the account) or
+  // 'wallet'. Withdrawals go back to the same place. Cleared when it is empty.
+  fundingMethod        String?  @map("funding_method")
+  fundingBankAccountId String?  @map("funding_bank_account_id") @db.Uuid
+  createdAt            DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt            DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  pool     Pool    @relation(fields: [poolId], references: [id], onDelete: Cascade)
-  investor AppUser @relation(fields: [investorId], references: [id])
+  pool               Pool         @relation(fields: [poolId], references: [id], onDelete: Cascade)
+  investor           AppUser      @relation(fields: [investorId], references: [id])
+  fundingBankAccount BankAccount? @relation(fields: [fundingBankAccountId], references: [id], onDelete: SetNull)
 
   @@unique([poolId, investorId])
   @@map("pool_positions")
@@ -346,7 +356,9 @@ model PoolPosition {
 // digits of the real account number are stored.
 model BankAccount {
   id                   String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  userId               String   @unique @map("user_id") @db.Uuid
+  userId               String   @map("user_id") @db.Uuid
+  // The account offered first for a new invoice or pool deposit.
+  isDefault            Boolean  @default(false) @map("is_default")
   bankName             String   @map("bank_name")
   accountHolder        String   @map("account_holder")
   accountLast4         String   @map("account_last4")
@@ -359,8 +371,11 @@ model BankAccount {
   createdAt            DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt            DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  user AppUser @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user            AppUser              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  payoutInvoices  AccountsReceivable[]
+  fundedPositions PoolPosition[]
 
+  @@index([userId])
   @@map("bank_accounts")
 }
 
